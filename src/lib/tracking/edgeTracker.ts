@@ -1,0 +1,1321 @@
+// Edge Track: chroma-aware Canny edge detection + collective multi-dot tracking inside the tracking circle.
+//
+// How it works:
+//  1. ROI-local chroma-aware edge detection (3×3 Gaussian denoise → Scharr luminance + opponent-chroma gradients
+//     → Canny non-maximum suppression → adaptive hysteresis + soft-ridge fallback) strictly inside the circle.
+//  2. Places tracking dots directly along the detected 1px edge ridges, balanced across 8 angular sectors
+//     so diverse edge orientations constrain 2D motion + scale + rotation collectively.
+//  3. Tracks only a cropped local pyramid around the predicted circle position with velocity warm-start,
+//     zero-mean brightness-compensated, aperture-safe regularized Lucas–Kanade + 3×3 neighborhood edge check.
+//  4. Combines all edge dots collectively via RANSAC + Huber-weighted IRLS directly against the reference
+//     constellation, yielding rock-steady sub-pixel accuracy without cumulative frame-to-frame drift.
+
+import type { TrackMask, TrackMotionModel } from '../../types';
+import {
+  applyX,
+  applyY,
+  fitWeightedAffineIRLS,
+  fitWeightedHomographyIRLS,
+  fitWeightedSimilarityIRLS,
+  fitWeightedTranslationIRLS,
+  identity,
+  invert,
+  localSimilarity,
+  median,
+  mul,
+  mulberry32,
+  OneEuro,
+  pointInEllipse,
+  quadAngle,
+  quadCx,
+  quadCy,
+  quadSize,
+  ransac,
+  transformQuad,
+  wrapAngle,
+  type Mat3,
+} from './math';
+import {
+  POINT_INLIER,
+  POINT_LOST,
+  POINT_OUTLIER,
+  POINT_RESCUED,
+  type MaskImage,
+  type StepOut,
+  type TrackerFrame,
+} from './pointTracker';
+import {
+  buildPyramid,
+  correlate,
+  ensureGradients,
+  extractPatch,
+  searchTemplate,
+  trackLK,
+  type LKParams,
+  type Pyramid,
+} from './vision';
+
+export interface EdgeDetectOptions {
+  maxDots: number;
+  /** 10–100, default 55 */
+  sensitivity: number;
+  minDist?: number;
+  existing?: Float32Array;
+  nExisting?: number;
+  accept?: (x: number, y: number) => boolean;
+  /** when > 0, return up to this many evenly sampled detected edge pixel coordinates [x, y, ...] */
+  maxPreviewEdges?: number;
+  /** inward shrink fraction so LK windows stay inside the circle (default 0.06) */
+  shrink?: number;
+  /** optional RGBA buffer for isoluminant chroma edge detection */
+  rgba?: Uint8ClampedArray | Uint8Array | null;
+  rgbaW?: number;
+  cropOx?: number;
+  cropOy?: number;
+}
+
+export interface EdgeDetectResult {
+  /** interleaved x, y coordinates of tracking dots placed along detected edges */
+  dots: Float32Array;
+  /** interleaved unit gradient normals (nx, ny) for each dot */
+  normals: Float32Array;
+  /** normalized edge-strength weight for each dot (0.5–1.6) */
+  weights: Float32Array;
+  /** interleaved x, y coordinates of detected edge pixels for live visual overlay */
+  edgePixels: Float32Array;
+  /** total count of detected edge pixels inside the circle */
+  edgeCount: number;
+  /** overall edge contrast quality inside the circle, 0–1 */
+  quality: number;
+}
+
+const INV256 = 0.00390625;
+const INV32 = 0.03125;
+
+export function grayFromRGBACropInto(
+  rgba: Uint8ClampedArray | Uint8Array,
+  fullW: number,
+  ox: number,
+  oy: number,
+  cw: number,
+  ch: number,
+  out: Float32Array,
+): Float32Array {
+  for (let y = 0; y < ch; y++) {
+    const srcRow = (oy + y) * fullW + ox;
+    const dstRow = y * cw;
+    for (let x = 0; x < cw; x++) {
+      const j = (srcRow + x) << 2;
+      out[dstRow + x] = (77 * rgba[j] + 150 * rgba[j + 1] + 29 * rgba[j + 2]) * INV256;
+    }
+  }
+  return out;
+}
+
+/** Fast cropped grayscale extraction from an RGBA frame buffer. */
+export function grayFromRGBACrop(
+  rgba: Uint8ClampedArray | Uint8Array,
+  fullW: number,
+  ox: number,
+  oy: number,
+  cw: number,
+  ch: number,
+): Float32Array {
+  return grayFromRGBACropInto(rgba, fullW, ox, oy, cw, ch, new Float32Array(cw * ch));
+}
+
+/**
+ * Detect edges strictly inside the tracking circle using a fast chroma-aware Canny pipeline
+ * (3×3 Gaussian → Scharr luma+chroma gradients → gradient-normal NMS → adaptive hysteresis + soft fallback)
+ * and place well-distributed tracking dots along the detected edges.
+ */
+export function detectEdgesInCircle(
+  gray: Float32Array,
+  w: number,
+  h: number,
+  quad: ArrayLike<number>,
+  opts: EdgeDetectOptions,
+): EdgeDetectResult {
+  const empty: EdgeDetectResult = {
+    dots: new Float32Array(0),
+    normals: new Float32Array(0),
+    weights: new Float32Array(0),
+    edgePixels: new Float32Array(0),
+    edgeCount: 0,
+    quality: 0,
+  };
+  if (opts.maxDots <= 0 || w < 8 || h < 8) return empty;
+
+  const cx = quadCx(quad);
+  const cy = quadCy(quad);
+  const qSize = quadSize(quad);
+
+  // Precompute ellipse basis once for O(1) inline testing
+  const ex = (quad[2] + quad[4] - quad[0] - quad[6]) * 0.25;
+  const ey = (quad[3] + quad[5] - quad[1] - quad[7]) * 0.25;
+  const fx = (quad[6] + quad[4] - quad[0] - quad[2]) * 0.25;
+  const fy = (quad[7] + quad[5] - quad[1] - quad[3]) * 0.25;
+  const eDet = ex * fy - ey * fx;
+  if (Math.abs(eDet) < 1e-12) return empty;
+  const invEDet = 1 / eDet;
+
+  const minX = Math.min(quad[0], quad[2], quad[4], quad[6]);
+  const maxX = Math.max(quad[0], quad[2], quad[4], quad[6]);
+  const minY = Math.min(quad[1], quad[3], quad[5], quad[7]);
+  const maxY = Math.max(quad[1], quad[3], quad[5], quad[7]);
+
+  const x0 = Math.max(2, Math.floor(minX));
+  const y0 = Math.max(2, Math.floor(minY));
+  const x1 = Math.min(w - 3, Math.ceil(maxX));
+  const y1 = Math.min(h - 3, Math.ceil(maxY));
+  const bw = x1 - x0 + 1;
+  const bh = y1 - y0 + 1;
+  if (bw < 5 || bh < 5) return empty;
+
+  // 1. Fast 3×3 Gaussian smoothing inside ROI (+1px border so gradients stay clean)
+  const sw = bw + 2;
+  const sh = bh + 2;
+  const smooth = new Float32Array(sw * sh);
+  for (let ly = 0; ly < sh; ly++) {
+    const gy = y0 - 1 + ly;
+    const r0 = (gy - 1) * w;
+    const r1 = gy * w;
+    const r2 = (gy + 1) * w;
+    const dst = ly * sw;
+    for (let lx = 0; lx < sw; lx++) {
+      const gx = x0 - 1 + lx;
+      smooth[dst + lx] =
+        (gray[r0 + gx - 1] +
+          2 * gray[r0 + gx] +
+          gray[r0 + gx + 1] +
+          2 * gray[r1 + gx - 1] +
+          4 * gray[r1 + gx] +
+          2 * gray[r1 + gx + 1] +
+          gray[r2 + gx - 1] +
+          2 * gray[r2 + gx] +
+          gray[r2 + gx + 1]) *
+        0.0625;
+    }
+  }
+
+  // Optional opponent-chroma buffers for isoluminant color edges, 3×3 Gaussian-denoised to suppress 4:2:0 chroma blocking
+  const hasRgba = !!opts.rgba && (opts.rgbaW ?? 0) > 0;
+  let rgBuf: Float32Array | null = null;
+  let byBuf: Float32Array | null = null;
+  if (hasRgba) {
+    const rgba = opts.rgba!;
+    const rw = opts.rgbaW!;
+    const ox = opts.cropOx ?? 0;
+    const oy = opts.cropOy ?? 0;
+    const rgRaw = new Float32Array(sw * sh);
+    const byRaw = new Float32Array(sw * sh);
+    for (let ly = 0; ly < sh; ly++) {
+      const srcRow = (oy + y0 - 1 + ly) * rw + ox + x0 - 1;
+      const dst = ly * sw;
+      for (let lx = 0; lx < sw; lx++) {
+        const j = (srcRow + lx) * 4;
+        const r = rgba[j];
+        const g = rgba[j + 1];
+        const b = rgba[j + 2];
+        rgRaw[dst + lx] = (r - g) * 0.5;
+        byRaw[dst + lx] = (2 * b - r - g) * 0.25;
+      }
+    }
+    rgBuf = new Float32Array(rgRaw);
+    byBuf = new Float32Array(byRaw);
+    for (let ly = 1; ly < sh - 1; ly++) {
+      const r0 = (ly - 1) * sw;
+      const r1 = ly * sw;
+      const r2 = (ly + 1) * sw;
+      for (let lx = 1; lx < sw - 1; lx++) {
+        rgBuf[r1 + lx] =
+          (rgRaw[r0 + lx - 1] + 2 * rgRaw[r0 + lx] + rgRaw[r0 + lx + 1] +
+            2 * rgRaw[r1 + lx - 1] + 4 * rgRaw[r1 + lx] + 2 * rgRaw[r1 + lx + 1] +
+            rgRaw[r2 + lx - 1] + 2 * rgRaw[r2 + lx] + rgRaw[r2 + lx + 1]) * 0.0625;
+        byBuf[r1 + lx] =
+          (byRaw[r0 + lx - 1] + 2 * byRaw[r0 + lx] + byRaw[r0 + lx + 1] +
+            2 * byRaw[r1 + lx - 1] + 4 * byRaw[r1 + lx] + 2 * byRaw[r1 + lx + 1] +
+            byRaw[r2 + lx - 1] + 2 * byRaw[r2 + lx] + byRaw[r2 + lx + 1]) * 0.0625;
+      }
+    }
+  }
+
+  // 2. Scharr 3×3 gradients + chroma fusion inside the circle
+  const nPix = bw * bh;
+  const gxBuf = new Float32Array(nPix);
+  const gyBuf = new Float32Array(nPix);
+  const magBuf = new Float32Array(nPix);
+  const inCircle = new Uint8Array(nPix);
+  const r2Buf = new Float32Array(nPix);
+
+  const shrink = opts.shrink ?? 0.06;
+  const invShrink = shrink > 0 && shrink < 0.45 ? 1 / (1 - shrink) : 1;
+  const invShrink2 = invShrink * invShrink;
+
+  for (let ly = 0; ly < bh; ly++) {
+    const sy = ly + 1;
+    const sRow = sy * sw;
+    const oRow = ly * bw;
+    const dyc = y0 + ly - cy;
+    for (let lx = 0; lx < bw; lx++) {
+      const dxc = x0 + lx - cx;
+      const u = (dxc * fy - dyc * fx) * invEDet;
+      const v = (dyc * ex - dxc * ey) * invEDet;
+      const r2 = u * u + v * v;
+      if (r2 > 1) continue;
+
+      const sx = lx + 1;
+      const idx = oRow + lx;
+      const i = sRow + sx;
+      const tl = smooth[i - sw - 1];
+      const tr = smooth[i - sw + 1];
+      const bl = smooth[i + sw - 1];
+      const br = smooth[i + sw + 1];
+      const gxL = (3 * (tr + br - tl - bl) + 10 * (smooth[i + 1] - smooth[i - 1])) * INV32;
+      const gyL = (3 * (bl + br - tl - tr) + 10 * (smooth[i + sw] - smooth[i - sw])) * INV32;
+      const lMag = Math.hypot(gxL, gyL);
+
+      let gx = gxL;
+      let gy = gyL;
+      let mag = lMag;
+
+      if (rgBuf && byBuf) {
+        const rgTl = rgBuf[i - sw - 1], rgTr = rgBuf[i - sw + 1], rgBl = rgBuf[i + sw - 1], rgBr = rgBuf[i + sw + 1];
+        const rgx = (3 * (rgTr + rgBr - rgTl - rgBl) + 10 * (rgBuf[i + 1] - rgBuf[i - 1])) * INV32;
+        const rgy = (3 * (rgBl + rgBr - rgTl - rgTr) + 10 * (rgBuf[i + sw] - rgBuf[i - sw])) * INV32;
+        const byTl = byBuf[i - sw - 1], byTr = byBuf[i - sw + 1], byBl = byBuf[i + sw - 1], byBr = byBuf[i + sw + 1];
+        const byx = (3 * (byTr + byBr - byTl - byBl) + 10 * (byBuf[i + 1] - byBuf[i - 1])) * INV32;
+        const byy = (3 * (byBl + byBr - byTl - byTr) + 10 * (byBuf[i + sw] - byBuf[i - sw])) * INV32;
+        const rgMag = Math.hypot(rgx, rgy);
+        const byMag = Math.hypot(byx, byy);
+        const cMag = rgMag + byMag;
+        if (cMag * 0.85 > lMag) {
+          if (rgMag >= byMag) {
+            gx = rgx;
+            gy = rgy;
+          } else {
+            gx = byx;
+            gy = byy;
+          }
+        }
+        mag = Math.max(lMag, cMag * 0.9) + Math.min(lMag, cMag) * 0.25;
+      }
+
+      gxBuf[idx] = gx;
+      gyBuf[idx] = gy;
+      magBuf[idx] = mag;
+      r2Buf[idx] = r2;
+      inCircle[idx] = r2 * invShrink2 <= 1 ? 2 : 1;
+    }
+  }
+
+  // 3. Continuous bilinear-interpolated Canny Non-Maximum Suppression along exact gradient normals (smooth 1px curves)
+  const nms = new Float32Array(nPix);
+  const HIST_BINS = 64;
+  const HIST_MAX = 48;
+  const hist = new Int32Array(HIST_BINS);
+  let maxMag = 0;
+  let sumMag = 0;
+  let nzCount = 0;
+
+  const sampleMag = (px: number, py: number) => {
+    const cxp = px < 0 ? 0 : px > bw - 1 ? bw - 1 : px;
+    const cyp = py < 0 ? 0 : py > bh - 1 ? bh - 1 : py;
+    const ix = cxp | 0;
+    const iy = cyp | 0;
+    const ix1 = ix + 1 < bw ? ix + 1 : ix;
+    const iy1 = iy + 1 < bh ? iy + 1 : iy;
+    const fx = cxp - ix;
+    const fy = cyp - iy;
+    const r0 = iy * bw;
+    const r1 = iy1 * bw;
+    return (
+      (magBuf[r0 + ix] * (1 - fx) + magBuf[r0 + ix1] * fx) * (1 - fy) +
+      (magBuf[r1 + ix] * (1 - fx) + magBuf[r1 + ix1] * fx) * fy
+    );
+  };
+
+  for (let ly = 1; ly < bh - 1; ly++) {
+    const row = ly * bw;
+    for (let lx = 1; lx < bw - 1; lx++) {
+      const idx = row + lx;
+      if (!inCircle[idx]) continue;
+      const m = magBuf[idx];
+      if (m < 1.0) continue;
+      const invM = 1 / m;
+      const nx = gxBuf[idx] * invM;
+      const ny = gyBuf[idx] * invM;
+      const m1 = sampleMag(lx + nx, ly + ny);
+      const m2 = sampleMag(lx - nx, ly - ny);
+      if (m >= m1 && m >= m2) {
+        nms[idx] = m;
+        if (m > maxMag) maxMag = m;
+        sumMag += m;
+        nzCount++;
+        const bin = Math.min(HIST_BINS - 1, Math.floor((m / HIST_MAX) * HIST_BINS));
+        hist[bin]++;
+      }
+    }
+  }
+
+  if (maxMag < 1.5 || nzCount === 0) return empty;
+
+  // 4. Adaptive histogram-percentile hysteresis thresholding controlled by sensitivity (10..100)
+  const sens = Math.min(100, Math.max(10, opts.sensitivity));
+  const tNorm = (sens - 10) / 90;
+  const targetTop = Math.max(1, Math.floor(nzCount * (0.12 + 0.52 * tNorm)));
+  let cum = 0;
+  let pThr = maxMag * 0.25;
+  for (let b = HIST_BINS - 1; b >= 0; b--) {
+    cum += hist[b];
+    if (cum >= targetTop) {
+      pThr = ((b + 0.5) / HIST_BINS) * HIST_MAX;
+      break;
+    }
+  }
+  const meanNms = sumMag / nzCount;
+  const peakFrac = 0.44 - 0.34 * tNorm;
+  const meanMult = 1.25 - 0.65 * tNorm;
+  const highThr = Math.max(2.0, Math.min(maxMag * peakFrac, pThr * 0.72 + meanNms * meanMult + 1.0));
+  const lowThr = Math.max(0.95, highThr * 0.4);
+
+  // 0 = none, 1 = weak, 2 = strong edge
+  const edgeState = new Uint8Array(nPix);
+  const queue = new Int32Array(nPix);
+  let qHead = 0;
+  let qTail = 0;
+
+  for (let ly = 1; ly < bh - 1; ly++) {
+    const row = ly * bw;
+    for (let lx = 1; lx < bw - 1; lx++) {
+      const idx = row + lx;
+      const v = nms[idx];
+      if (v >= highThr) {
+        edgeState[idx] = 2;
+        queue[qTail++] = idx;
+      } else if (v >= lowThr) {
+        edgeState[idx] = 1;
+      }
+    }
+  }
+
+  // 8-connected hysteresis trace
+  while (qHead < qTail) {
+    const cur = queue[qHead++];
+    const lx = cur % bw;
+    const ly = (cur - lx) / bw;
+    for (let dy = -1; dy <= 1; dy++) {
+      const ny = ly + dy;
+      if (ny < 1 || ny >= bh - 1) continue;
+      const nRow = ny * bw;
+      for (let dx = -1; dx <= 1; dx++) {
+        if (dx === 0 && dy === 0) continue;
+        const nx = lx + dx;
+        if (nx < 1 || nx >= bw - 1) continue;
+        const nIdx = nRow + nx;
+        if (edgeState[nIdx] === 1) {
+          edgeState[nIdx] = 2;
+          queue[qTail++] = nIdx;
+        }
+      }
+    }
+  }
+
+  // Soft-edge fallback: if strict hysteresis produced too few edges on a soft/blurry region, promote strongest weak ridges
+  if (qTail < Math.max(8, Math.floor(opts.maxDots * 0.5))) {
+    for (let ly = 1; ly < bh - 1; ly++) {
+      const row = ly * bw;
+      for (let lx = 1; lx < bw - 1; lx++) {
+        const idx = row + lx;
+        if (edgeState[idx] === 1 && nms[idx] >= lowThr * 1.1) edgeState[idx] = 2;
+      }
+    }
+  }
+
+  // Collect all strong edge pixels + score each candidate for dot placement
+  const allEdges: number[] = [];
+  const sectors: { idx: number; x: number; y: number; score: number; mag: number; cornerBoost: number }[][] = [[], [], [], [], [], [], [], []];
+
+  for (let ly = 1; ly < bh - 1; ly++) {
+    const row = ly * bw;
+    const py = y0 + ly;
+    for (let lx = 1; lx < bw - 1; lx++) {
+      const idx = row + lx;
+      if (edgeState[idx] !== 2) continue;
+      const px = x0 + lx;
+      allEdges.push(px, py);
+
+      // Slight inward margin for tracking dots so LK patches stay on the target
+      if (inCircle[idx] !== 2) continue;
+      if (opts.accept && !opts.accept(px, py)) continue;
+
+      let sxx = 0;
+      let sxy = 0;
+      let syy = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        const rr = (ly + dy) * bw + lx;
+        for (let dx = -1; dx <= 1; dx++) {
+          const g1 = gxBuf[rr + dx];
+          const g2 = gyBuf[rr + dx];
+          sxx += g1 * g1;
+          sxy += g1 * g2;
+          syy += g2 * g2;
+        }
+      }
+      const trace = sxx + syy;
+      const diff = Math.sqrt((sxx - syy) * (sxx - syy) + 4 * sxy * sxy);
+      const lambdaMax = (trace + diff) * 0.5;
+      const lambdaMin = Math.max(0, (trace - diff) * 0.5);
+      const coherence = (lambdaMax - lambdaMin) / (lambdaMax + lambdaMin + 1e-6);
+      const mag = magBuf[idx];
+      const sqrtLam = Math.sqrt(lambdaMin);
+      const isoRatio = Math.min(1.5, sqrtLam / Math.max(1, mag));
+      const structureFactor = 0.72 + 0.28 * Math.max(coherence, Math.min(1, isoRatio));
+      const radial = 1.18 - 0.42 * r2Buf[idx];
+      const score = mag * (1 + 0.55 * sqrtLam) * structureFactor * radial;
+      const cornerBoost = (0.8 + 0.25 * Math.min(2, sqrtLam / Math.max(1, mag))) * (0.88 + 0.12 * coherence);
+
+      const ang = Math.atan2(py - cy, px - cx);
+      const sec = ((Math.floor(((ang + Math.PI) / (2 * Math.PI)) * 8) % 8) + 8) & 7;
+      sectors[sec].push({ idx, x: px, y: py, score, mag, cornerBoost });
+    }
+  }
+
+  const edgeCount = allEdges.length >> 1;
+  if (edgeCount === 0) return empty;
+
+  let edgePixels = new Float32Array(0);
+  if (opts.maxPreviewEdges && opts.maxPreviewEdges > 0) {
+    const stride = Math.max(1, Math.ceil(edgeCount / opts.maxPreviewEdges));
+    const sampled: number[] = [];
+    for (let i = 0; i < edgeCount; i += stride) {
+      sampled.push(allEdges[i * 2], allEdges[i * 2 + 1]);
+    }
+    edgePixels = new Float32Array(sampled);
+  }
+
+  // 5. Sector-balanced spatial NMS dot placement using flat zero-GC linked-list grid
+  for (let s = 0; s < 8; s++) {
+    if (sectors[s].length > 1) sectors[s].sort((a, b) => b.score - a.score);
+  }
+
+  const circlePerimeter = Math.PI * qSize;
+  const autoMinDist = Math.max(3.2, Math.min(20, (circlePerimeter / Math.max(8, opts.maxDots)) * 0.7));
+  const minDist = opts.minDist ?? autoMinDist;
+  const d2Min = minDist * minDist;
+  const cell = Math.max(1, minDist);
+  const gw = Math.ceil(w / cell) + 1;
+  const gh = Math.ceil(h / cell) + 1;
+  const ne = opts.existing ? (opts.nExisting ?? (opts.existing.length >> 1)) : 0;
+  const maxNodes = ne + opts.maxDots;
+  const head = new Int32Array(gw * gh).fill(-1);
+  const next = new Int32Array(maxNodes).fill(-1);
+  const gxNode = new Float32Array(maxNodes);
+  const gyNode = new Float32Array(maxNodes);
+  let nodeCount = 0;
+
+  const put = (x: number, y: number) => {
+    if (nodeCount >= maxNodes) return;
+    const gx = Math.min(gw - 1, Math.max(0, Math.floor(x / cell)));
+    const gy = Math.min(gh - 1, Math.max(0, Math.floor(y / cell)));
+    const key = gy * gw + gx;
+    const id = nodeCount++;
+    gxNode[id] = x;
+    gyNode[id] = y;
+    next[id] = head[key];
+    head[key] = id;
+  };
+
+  const isFree = (x: number, y: number) => {
+    const gx = Math.floor(x / cell);
+    const gy = Math.floor(y / cell);
+    const y0g = Math.max(0, gy - 1);
+    const y1g = Math.min(gh - 1, gy + 1);
+    const x0g = Math.max(0, gx - 1);
+    const x1g = Math.min(gw - 1, gx + 1);
+    for (let yy = y0g; yy <= y1g; yy++) {
+      for (let xx = x0g; xx <= x1g; xx++) {
+        let id = head[yy * gw + xx];
+        while (id !== -1) {
+          const dx = gxNode[id] - x;
+          const dy = gyNode[id] - y;
+          if (dx * dx + dy * dy < d2Min) return false;
+          id = next[id];
+        }
+      }
+    }
+    return true;
+  };
+
+  if (opts.existing) {
+    for (let k = 0; k < ne; k++) put(opts.existing[k * 2], opts.existing[k * 2 + 1]);
+  }
+
+  const pickedDots: number[] = [];
+  const pickedNormals: number[] = [];
+  const pickedMags: number[] = [];
+  const pickedBoost: number[] = [];
+  const cursors = new Int32Array(8);
+
+  let progressed = true;
+  while (pickedMags.length < opts.maxDots && progressed) {
+    progressed = false;
+    for (let s = 0; s < 8 && pickedMags.length < opts.maxDots; s++) {
+      const list = sectors[s];
+      while (cursors[s] < list.length) {
+        const cand = list[cursors[s]++];
+        if (!isFree(cand.x, cand.y)) continue;
+        put(cand.x, cand.y);
+        pickedDots.push(cand.x, cand.y);
+        const invM = cand.mag > 1e-6 ? 1 / cand.mag : 0;
+        pickedNormals.push(gxBuf[cand.idx] * invM, gyBuf[cand.idx] * invM);
+        pickedMags.push(cand.mag);
+        pickedBoost.push(cand.cornerBoost);
+        progressed = true;
+        break;
+      }
+    }
+  }
+
+  const count = pickedMags.length;
+  const weights = new Float32Array(count);
+  if (count > 0) {
+    let meanW = 0;
+    for (let i = 0; i < count; i++) meanW += pickedMags[i];
+    meanW = Math.max(1e-6, meanW / count);
+    for (let i = 0; i < count; i++) {
+      weights[i] = Math.min(1.8, Math.max(0.45, (pickedMags[i] / meanW) * pickedBoost[i]));
+    }
+  }
+
+  const dotCoverage = Math.min(1, count / Math.max(6, Math.min(opts.maxDots, 16)));
+  const contrastScore = Math.min(1, maxMag / 24);
+  const quality = dotCoverage * (0.35 + 0.65 * contrastScore);
+
+  return {
+    dots: new Float32Array(pickedDots),
+    normals: new Float32Array(pickedNormals),
+    weights,
+    edgePixels,
+    edgeCount,
+    quality,
+  };
+}
+
+// ───────────────────────────── EdgeTracker worker engine ─────────────────────────────
+
+export interface EdgeTrackerOptions {
+  model: TrackMotionModel;
+  followSize: boolean;
+  sensitivity: number;
+  maxDots: number;
+  mask: TrackMask;
+}
+
+interface CroppedPyr {
+  ox: number;
+  oy: number;
+  w: number;
+  h: number;
+  pyr: Pyramid;
+}
+
+const TPL_SIZE = 20;
+const ET_FALLBACK: TrackMotionModel[] = ['perspective', 'affine', 'similarity', 'translation'];
+const ET_NEED: Record<TrackMotionModel, number> = { perspective: 12, affine: 7, similarity: 3, translation: 1 };
+const ET_ITERS: Record<TrackMotionModel, number> = { perspective: 180, affine: 100, similarity: 90, translation: 30 };
+
+export class EdgeTracker {
+  private o: EdgeTrackerOptions;
+  private prevCrop!: CroppedPyr;
+  private frameW = 0;
+  private frameH = 0;
+  private pts = new Float32Array(0);
+  /** Reference-frame coordinates of each edge dot (absolute pose → zero cumulative drift) */
+  private off = new Float32Array(0);
+  /** Reference unit gradient normals of each edge dot */
+  private normals = new Float32Array(0);
+  /** Edge-strength weights for collective IRLS voting */
+  private weights = new Float32Array(0);
+  /** Surviving frame count for each dot */
+  private age = new Uint16Array(0);
+  private n = 0;
+  /** Reference frame → current frame transform */
+  private M: Mat3 = identity();
+  /** Smoothed frame-to-frame transform for rotation/scale-aware LK warm-start */
+  private predStep: Mat3 = identity();
+  private ref = new Float64Array(8);
+  private motion = new Float64Array(8);
+  private roi = new Float64Array(8);
+  /** Smoothed collective velocity (px/frame) for warm-starting LK */
+  private vx = 0;
+  private vy = 0;
+  private tplInit: Float32Array | null = null;
+  private tplRecent: Float32Array | null = null;
+  private searching = 0;
+  private unlike = 0;
+  private frameNo = 0;
+  private lk!: LKParams;
+  private fbMax = 1.4;
+  private thr = 1.8;
+  private rand = mulberry32(0xed6e7ac);
+  private c0x = 0;
+  private c0y = 0;
+  private rawCx = 0;
+  private rawCy = 0;
+  private lastRawTh = 0;
+  private fCx = new OneEuro(2.6, 0.34, 8.0);
+  private fCy = new OneEuro(2.6, 0.34, 8.0);
+  private fLogS = new OneEuro(1.8, 0.08, 5.0);
+  private fTh = new OneEuro(2.0, 0.1, 5.0);
+  private fQuad = Array.from({ length: 8 }, () => new OneEuro(2.6, 0.34, 8.0));
+  private sCap = 0;
+  private sSrcLocal = new Float32Array(0);
+  private sGuessLocal = new Float32Array(0);
+  private sFwdLocal = new Float32Array(0);
+  private sBackLocal = new Float32Array(0);
+  private sSt = new Uint8Array(0);
+  private sSt2 = new Uint8Array(0);
+  private sErr = new Float32Array(0);
+  private sErr2 = new Float32Array(0);
+  private sStatus = new Uint8Array(0);
+  private sFwdGlobal = new Float32Array(0);
+  private sUse = new Int32Array(0);
+  private sWeights = new Float32Array(0);
+  private sInlierSet = new Int32Array(0);
+  private sDxs = new Float64Array(0);
+  private sDys = new Float64Array(0);
+  private sDevs = new Float64Array(0);
+  private sSeedExisting = new Float32Array(0);
+  private pLocalQ = new Float64Array(8);
+  private pSq = new Float64Array(8);
+  private pScratch = new Float32Array(TPL_SIZE * TPL_SIZE);
+  private rSrc = new Float32Array(28 * 2);
+  private rGuess = new Float32Array(28 * 2);
+  private rOut = new Float32Array(28 * 2);
+  private rSt = new Uint8Array(28);
+  private rErr = new Float32Array(28);
+  private cropBufA = new Float32Array(0);
+  private cropBufB = new Float32Array(0);
+  private cropToggle = false;
+
+  constructor(o: EdgeTrackerOptions) {
+    this.o = o;
+  }
+
+  private ensureSolveBufs(n: number) {
+    if (n <= this.sCap) return;
+    const cap = Math.max(n, 128);
+    this.sCap = cap;
+    this.sSrcLocal = new Float32Array(cap * 2);
+    this.sGuessLocal = new Float32Array(cap * 2);
+    this.sFwdLocal = new Float32Array(cap * 2);
+    this.sBackLocal = new Float32Array(cap * 2);
+    this.sSt = new Uint8Array(cap);
+    this.sSt2 = new Uint8Array(cap);
+    this.sErr = new Float32Array(cap);
+    this.sErr2 = new Float32Array(cap);
+    this.sStatus = new Uint8Array(cap);
+    this.sFwdGlobal = new Float32Array(cap * 2);
+    this.sUse = new Int32Array(cap);
+    this.sWeights = new Float32Array(cap);
+    this.sInlierSet = new Int32Array(cap);
+    this.sDxs = new Float64Array(cap);
+    this.sDys = new Float64Array(cap);
+    this.sDevs = new Float64Array(cap);
+  }
+
+  private resetFilters(q: ArrayLike<number>) {
+    const cx = quadCx(q);
+    const cy = quadCy(q);
+    this.rawCx = cx;
+    this.rawCy = cy;
+    this.lastRawTh = 0;
+    this.fCx.reset(cx);
+    this.fCy.reset(cy);
+    this.fLogS.reset(0);
+    this.fTh.reset(0);
+    for (let i = 0; i < 8; i++) this.fQuad[i].reset(q[i]);
+  }
+
+  /** Worker skips full-frame pyramid construction; EdgeTracker builds only a tiny local ROI crop pyramid! */
+  get pyramidLevels() {
+    return 0;
+  }
+
+  /** Initial edge dots in frame pixel coords [x, y, status, ...] for immediate frame-0 feedback. */
+  initialPoints(): Float32Array {
+    const out = new Float32Array(this.n * 3);
+    for (let i = 0; i < this.n; i++) {
+      out[i * 3] = this.pts[i * 2];
+      out[i * 3 + 1] = this.pts[i * 2 + 1];
+      out[i * 3 + 2] = POINT_INLIER;
+    }
+    return out;
+  }
+
+  private maskOk(mask: MaskImage | null, x: number, y: number): boolean {
+    if (!mask || this.o.mask === 'none') return true;
+    const mx = Math.min(mask.w - 1, Math.max(0, Math.floor((x / this.frameW) * mask.w)));
+    const my = Math.min(mask.h - 1, Math.max(0, Math.floor((y / this.frameH) * mask.h)));
+    const v = mask.data[my * mask.w + mx];
+    return this.o.mask === 'subject' ? v > 128 : v < 96;
+  }
+
+  /** Extract a fast local pyramid covering only the tracking circle plus a generous motion margin. */
+  private makeCrop(f: TrackerFrame, cx: number, cy: number, qSize: number, extraMargin = 0): CroppedPyr {
+    const half = Math.ceil(Math.max(qSize * 1.1 + 52, 82) + extraMargin);
+    const x0 = Math.max(0, Math.floor(cx - half));
+    const y0 = Math.max(0, Math.floor(cy - half));
+    const x1 = Math.min(f.w, Math.ceil(cx + half));
+    const y1 = Math.min(f.h, Math.ceil(cy + half));
+    const cw = Math.max(24, x1 - x0);
+    const ch = Math.max(24, y1 - y0);
+    const ox = Math.min(x0, Math.max(0, f.w - cw));
+    const oy = Math.min(y0, Math.max(0, f.h - ch));
+    const need = cw * ch;
+    let buf = this.cropToggle ? this.cropBufA : this.cropBufB;
+    if (buf.length < need) {
+      buf = new Float32Array(need);
+      if (this.cropToggle) this.cropBufA = buf;
+      else this.cropBufB = buf;
+    }
+    this.cropToggle = !this.cropToggle;
+    const out = buf.length === need ? buf : buf.subarray(0, need);
+    const gray = f.rgba
+      ? grayFromRGBACropInto(f.rgba, f.w, ox, oy, cw, ch, out)
+      : (() => {
+          for (let y = 0; y < ch; y++) out.set(f.gray.subarray((oy + y) * f.w + ox, (oy + y) * f.w + ox + cw), y * cw);
+          return out;
+        })();
+    const levels = qSize > 110 ? 4 : qSize > 56 ? 3 : 2;
+    return { ox, oy, w: cw, h: ch, pyr: buildPyramid(gray, cw, ch, levels) };
+  }
+
+  private toCropQuad(crop: CroppedPyr, q: ArrayLike<number>): Float64Array {
+    const out = this.pLocalQ;
+    for (let i = 0; i < 4; i++) {
+      out[i * 2] = q[i * 2] - crop.ox;
+      out[i * 2 + 1] = q[i * 2 + 1] - crop.oy;
+    }
+    return out;
+  }
+
+  private seedEdges(f: TrackerFrame, crop: CroppedPyr, mask: MaskImage | null, maxAdd: number) {
+    if (maxAdd <= 0) return;
+    const localQuad = this.toCropQuad(crop, this.roi);
+    if (this.sSeedExisting.length < this.n * 2) this.sSeedExisting = new Float32Array(Math.max(this.n * 2, 256));
+    const existingLocal = this.sSeedExisting;
+    for (let i = 0; i < this.n; i++) {
+      existingLocal[i * 2] = this.pts[i * 2] - crop.ox;
+      existingLocal[i * 2 + 1] = this.pts[i * 2 + 1] - crop.oy;
+    }
+
+    const run = (useMask: boolean, sensitivity: number) =>
+      detectEdgesInCircle(crop.pyr[0].img, crop.w, crop.h, localQuad, {
+        maxDots: maxAdd,
+        sensitivity,
+        existing: existingLocal,
+        nExisting: this.n,
+        accept: useMask && mask && this.o.mask !== 'none' ? (lx, ly) => this.maskOk(mask, lx + crop.ox, ly + crop.oy) : undefined,
+        shrink: 0.05,
+        rgba: f.rgba,
+        rgbaW: f.w,
+        cropOx: crop.ox,
+        cropOy: crop.oy,
+      });
+
+    let res = run(true, this.o.sensitivity);
+    if ((res.dots.length >> 1) < 4 && mask && this.o.mask !== 'none') {
+      const all = run(false, this.o.sensitivity);
+      if (all.dots.length > res.dots.length * 2) res = all;
+    }
+
+    // Automatically relax sensitivity once on softer/low-contrast areas
+    if (this.n === 0 && (res.dots.length >> 1) < 5 && this.o.sensitivity < 92) {
+      res = run(false, Math.min(96, this.o.sensitivity + 30));
+    }
+
+    const m = res.dots.length >> 1;
+    if (!m) return;
+
+    const inv = invert(this.M) ?? identity();
+    const pts = new Float32Array((this.n + m) * 2);
+    const off = new Float32Array((this.n + m) * 2);
+    const normals = new Float32Array((this.n + m) * 2);
+    const weights = new Float32Array(this.n + m);
+    const age = new Uint16Array(this.n + m);
+
+    pts.set(this.pts.subarray(0, this.n * 2));
+    off.set(this.off.subarray(0, this.n * 2));
+    normals.set(this.normals.subarray(0, this.n * 2));
+    weights.set(this.weights.subarray(0, this.n));
+    age.set(this.age.subarray(0, this.n));
+
+    for (let i = 0; i < m; i++) {
+      const gx = res.dots[i * 2] + crop.ox;
+      const gy = res.dots[i * 2 + 1] + crop.oy;
+      pts[(this.n + i) * 2] = gx;
+      pts[(this.n + i) * 2 + 1] = gy;
+      off[(this.n + i) * 2] = applyX(inv, gx, gy);
+      off[(this.n + i) * 2 + 1] = applyY(inv, gx, gy);
+      normals[(this.n + i) * 2] = res.normals[i * 2];
+      normals[(this.n + i) * 2 + 1] = res.normals[i * 2 + 1];
+      weights[this.n + i] = res.weights[i];
+    }
+
+    this.pts = pts;
+    this.off = off;
+    this.normals = normals;
+    this.weights = weights;
+    this.age = age;
+    this.n += m;
+  }
+
+  private extractCropPatch(crop: CroppedPyr, q: ArrayLike<number>, out: Float32Array = this.pScratch) {
+    const localQ = this.toCropQuad(crop, q);
+    const size = quadSize(localQ);
+    const lvl = Math.max(0, Math.min(crop.pyr.length - 1, Math.round(Math.log2(Math.max(1, size / 28)))));
+    const s = 1 / (1 << lvl);
+    const sq = this.pSq;
+    for (let i = 0; i < 8; i++) sq[i] = localQ[i] * s;
+    const ep = extractPatch(crop.pyr[lvl], sq, TPL_SIZE, out);
+    return { patch: ep.patch, std: ep.std, lvl, sq };
+  }
+
+  init(f: TrackerFrame, quad: ArrayLike<number>): string | null {
+    this.frameW = f.w;
+    this.frameH = f.h;
+    const k = Math.max(f.w, f.h) / 480;
+    // Aperture-safe regularized LK tracks BOTH 2D corners AND 1D edge ridges cleanly across lighting shifts
+    this.lk = { radius: 7, iterations: 14, epsilon: 0.012, minEigen: 0.35, regularize: 0.45 };
+    this.fbMax = 1.3 * Math.max(1, k);
+    this.thr = 1.65 * Math.max(1, k);
+
+    for (let i = 0; i < 8; i++) this.ref[i] = this.motion[i] = this.roi[i] = quad[i];
+    this.c0x = quadCx(this.ref);
+    this.c0y = quadCy(this.ref);
+    this.resetFilters(this.motion);
+    this.M = identity();
+    this.predStep = identity();
+    this.pts = new Float32Array(0);
+    this.off = new Float32Array(0);
+    this.normals = new Float32Array(0);
+    this.weights = new Float32Array(0);
+    this.age = new Uint16Array(0);
+    this.n = 0;
+    this.vx = 0;
+    this.vy = 0;
+    this.searching = 0;
+    this.unlike = 0;
+    this.frameNo = 0;
+
+    const cx = quadCx(this.roi);
+    const cy = quadCy(this.roi);
+    const qSize = quadSize(this.roi);
+    const crop = this.makeCrop(f, cx, cy, qSize);
+
+    this.seedEdges(f, crop, f.mask, this.o.maxDots);
+    if (this.n < 2) return 'low-detail';
+
+    const t = this.extractCropPatch(crop, this.roi);
+    this.tplInit = t.std > 1.2 ? t.patch.slice() : null;
+    this.tplRecent = t.std > 1.2 ? t.patch.slice() : null;
+    this.prevCrop = crop;
+    return null;
+  }
+
+  private solve(currCrop: CroppedPyr, shift: [number, number] | null) {
+    const n = this.n;
+    const A = this.prevCrop;
+    const B = currCrop;
+    this.ensureSolveBufs(n);
+    const srcLocal = this.sSrcLocal;
+    const guessLocal = this.sGuessLocal;
+    const fwdLocal = this.sFwdLocal;
+    const backLocal = this.sBackLocal;
+    const st = this.sSt;
+    const st2 = this.sSt2;
+    const err = this.sErr;
+    const err2 = this.sErr2;
+    const status = this.sStatus;
+    status.fill(POINT_LOST, 0, n);
+    const fwdGlobal = this.sFwdGlobal;
+    const use = this.sUse;
+    const weights = this.sWeights;
+    const inlierSet = this.sInlierSet;
+    let nUse = 0;
+
+    const predDx = shift ? shift[0] : this.vx;
+    const predDy = shift ? shift[1] : this.vy;
+    const useMatPred = !shift && this.searching === 0 && this.frameNo > 1;
+
+    for (let i = 0; i < n; i++) {
+      const gx = this.pts[i * 2];
+      const gy = this.pts[i * 2 + 1];
+      srcLocal[i * 2] = gx - A.ox;
+      srcLocal[i * 2 + 1] = gy - A.oy;
+      if (useMatPred) {
+        guessLocal[i * 2] = applyX(this.predStep, gx, gy) - B.ox;
+        guessLocal[i * 2 + 1] = applyY(this.predStep, gx, gy) - B.oy;
+      } else {
+        guessLocal[i * 2] = gx + predDx - B.ox;
+        guessLocal[i * 2 + 1] = gy + predDy - B.oy;
+      }
+    }
+
+    const loose = this.searching > 0 ? 1.9 : 1;
+    if (n > 0) {
+      trackLK(A.pyr, B.pyr, srcLocal, n, fwdLocal, st, err, this.lk, guessLocal);
+      trackLK(B.pyr, A.pyr, fwdLocal, n, backLocal, st2, err2, this.lk, srcLocal);
+
+      ensureGradients(B.pyr[0]);
+      const bgx = B.pyr[0].gx!;
+      const bgy = B.pyr[0].gy!;
+      const bw = B.w;
+      const bh = B.h;
+      const fb2 = this.fbMax * this.fbMax * loose * loose;
+
+      for (let i = 0; i < n; i++) {
+        if (!st[i] || !st2[i]) continue;
+        const lx = fwdLocal[i * 2];
+        const ly = fwdLocal[i * 2 + 1];
+        fwdGlobal[i * 2] = lx + B.ox;
+        fwdGlobal[i * 2 + 1] = ly + B.oy;
+        status[i] = POINT_OUTLIER;
+
+        const bdx = backLocal[i * 2] - srcLocal[i * 2];
+        const bdy = backLocal[i * 2 + 1] - srcLocal[i * 2 + 1];
+        const bd2 = bdx * bdx + bdy * bdy;
+        if (bd2 > fb2 || err[i] > 48) continue;
+
+        // 3×3 neighborhood edge check tolerates sub-pixel offset & mild motion blur while blocking flat background drift
+        const ix = Math.round(lx);
+        const iy = Math.round(ly);
+        if (ix >= 1 && ix < bw - 1 && iy >= 1 && iy < bh - 1) {
+          let maxG2 = 0;
+          for (let dy = -1; dy <= 1; dy++) {
+            const rr = (iy + dy) * bw + ix;
+            for (let dx = -1; dx <= 1; dx++) {
+              const g1 = bgx[rr + dx];
+              const g2 = bgy[rr + dx];
+              const m2 = g1 * g1 + g2 * g2;
+              if (m2 > maxG2) maxG2 = m2;
+            }
+          }
+          if (maxG2 < 0.55) continue; // ~0.74 gradient mag floor
+        }
+        const ageBoost = 1 + Math.min(0.55, this.age[i] * 0.035);
+        weights[i] = (this.weights[i] * ageBoost) / (1 + err[i] * 0.1 + Math.sqrt(bd2) * 0.35);
+        use[nUse++] = i;
+      }
+    }
+
+    let ok = false;
+    let abs: Mat3 | null = null;
+    let step: Mat3 | null = null;
+    let inliers = 0;
+    let geo = 0;
+
+    if (nUse >= 1) {
+      const prevInv = invert(this.M) ?? identity();
+      const rx = quadCx(this.roi);
+      const ry = quadCy(this.roi);
+      const modelStart = ET_FALLBACK.indexOf(this.o.model);
+      const maxLevel = this.o.model === 'translation' && this.o.followSize ? 2 : modelStart;
+
+      for (let m = maxLevel; m < ET_FALLBACK.length - 1; m++) {
+        const model = ET_FALLBACK[m];
+        if (nUse < ET_NEED[model]) continue;
+        const res = ransac(model, this.off, fwdGlobal, use, nUse, this.thr * 1.4 * loose, ET_ITERS[model], this.rand);
+        if (!res || res.count < Math.max(ET_NEED[model], Math.ceil(0.30 * nUse)) || res.count < Math.ceil(0.16 * n)) {
+          continue;
+        }
+        let q = 0;
+        for (let k = 0; k < nUse; k++) {
+          if (res.inlier[use[k]]) inlierSet[q++] = use[k];
+        }
+        const refined =
+          (model === 'perspective'
+            ? fitWeightedHomographyIRLS(this.off, fwdGlobal, weights, inlierSet, q, this.thr * 0.85)
+            : model === 'affine'
+              ? fitWeightedAffineIRLS(this.off, fwdGlobal, weights, inlierSet, q, this.thr * 0.8)
+              : fitWeightedSimilarityIRLS(this.off, fwdGlobal, weights, inlierSet, q, this.thr * 0.8)) ?? res.H;
+        const stp = mul(refined, prevInv);
+        const loc = localSimilarity(stp, rx, ry);
+        if (loc.scale >= 0.65 && loc.scale <= 1.55 && Number.isFinite(applyX(stp, rx, ry))) {
+          abs = refined;
+          step = stp;
+          inliers = q;
+          for (let k = 0; k < q; k++) status[inlierSet[k]] = POINT_INLIER;
+          geo = q / nUse;
+          ok = true;
+          break;
+        }
+      }
+
+      // Translation fallback or pure translation mode: fit frame-to-frame weighted delta so existing scale/rotation in M stays intact
+      if (!ok && nUse >= 1) {
+        const dxs = this.sDxs;
+        const dys = this.sDys;
+        for (let k = 0; k < nUse; k++) {
+          const i = use[k] * 2;
+          dxs[k] = fwdGlobal[i] - this.pts[i];
+          dys[k] = fwdGlobal[i + 1] - this.pts[i + 1];
+        }
+        const mx = median(dxs, nUse);
+        const my = median(dys, nUse);
+        const devs = this.sDevs;
+        for (let k = 0; k < nUse; k++) devs[k] = Math.hypot(dxs[k] - mx, dys[k] - my);
+        const mad = median(devs, nUse);
+        const gate = Math.max(this.thr * 1.4 * loose, mad * 2.6 + 0.8);
+
+        let q = 0;
+        for (let k = 0; k < nUse; k++) {
+          if (devs[k] <= gate) inlierSet[q++] = use[k];
+        }
+        if (q >= Math.max(nUse >= 3 ? 2 : 1, Math.ceil(0.28 * nUse)) && q >= Math.ceil(0.15 * n)) {
+          const stp = fitWeightedTranslationIRLS(this.pts, fwdGlobal, weights, inlierSet, q, this.thr * 0.8);
+          if (stp && Number.isFinite(applyX(stp, rx, ry))) {
+            abs = mul(stp, this.M);
+            step = stp;
+            inliers = q;
+            for (let k = 0; k < q; k++) status[inlierSet[k]] = POINT_INLIER;
+            geo = q / nUse;
+            ok = true;
+          }
+        }
+      }
+
+      // Fast edge-guided rescue for dots that missed LK
+      if (ok && abs) {
+        let cnt = 0;
+        for (let i = 0; i < n && cnt < 28; i++) {
+          if (status[i] !== POINT_INLIER) inlierSet[cnt++] = i;
+        }
+        if (cnt > 0) {
+          for (let k = 0; k < cnt; k++) {
+            const i = inlierSet[k];
+            this.rSrc[k * 2] = this.pts[i * 2] - A.ox;
+            this.rSrc[k * 2 + 1] = this.pts[i * 2 + 1] - A.oy;
+            this.rGuess[k * 2] = applyX(abs, this.off[i * 2], this.off[i * 2 + 1]) - B.ox;
+            this.rGuess[k * 2 + 1] = applyY(abs, this.off[i * 2], this.off[i * 2 + 1]) - B.oy;
+          }
+          trackLK([A.pyr[0]], [B.pyr[0]], this.rSrc, cnt, this.rOut, this.rSt, this.rErr, { ...this.lk, iterations: 8 }, this.rGuess);
+          for (let k = 0; k < cnt; k++) {
+            if (!this.rSt[k] || this.rErr[k] > 28) continue;
+            if (Math.hypot(this.rOut[k * 2] - this.rGuess[k * 2], this.rOut[k * 2 + 1] - this.rGuess[k * 2 + 1]) > this.thr * 0.95) continue;
+            const i = inlierSet[k];
+            fwdGlobal[i * 2] = this.rOut[k * 2] + B.ox;
+            fwdGlobal[i * 2 + 1] = this.rOut[k * 2 + 1] + B.oy;
+            status[i] = POINT_RESCUED;
+          }
+        }
+      }
+    }
+
+    const points = new Float32Array(n * 3);
+    for (let i = 0; i < n; i++) {
+      const moved = status[i] !== POINT_LOST;
+      points[i * 3] = moved ? fwdGlobal[i * 2] : this.pts[i * 2];
+      points[i * 3 + 1] = moved ? fwdGlobal[i * 2 + 1] : this.pts[i * 2 + 1];
+      points[i * 3 + 2] = status[i];
+    }
+
+    return { ok, abs, step, fwdGlobal, status, inliers, geo, points };
+  }
+
+  private accept(f: TrackerFrame, currCrop: CroppedPyr, mask: MaskImage | null, m: ReturnType<EdgeTracker['solve']>) {
+    const prevRawCx = this.rawCx;
+    const prevRawCy = this.rawCy;
+    const wasSearching = this.searching > 0;
+
+    if (m.abs && m.step) {
+      this.M = m.abs;
+      transformQuad(m.abs, this.ref, this.motion);
+      const rawCx = quadCx(this.motion);
+      const rawCy = quadCy(this.motion);
+      const rawS = quadSize(this.motion) / quadSize(this.ref);
+      const rawTh = wrapAngle(quadAngle(this.motion) - quadAngle(this.ref));
+      this.rawCx = rawCx;
+      this.rawCy = rawCy;
+
+      const oldRoiCx = quadCx(this.roi);
+      const oldRoiCy = quadCy(this.roi);
+      const stepLoc = localSimilarity(m.step, oldRoiCx, oldRoiCy);
+      const rs = this.o.followSize ? stepLoc.scale : 1;
+      const stepCx = applyX(m.step, oldRoiCx, oldRoiCy);
+      const stepCy = applyY(m.step, oldRoiCx, oldRoiCy);
+
+      let cx = rawCx;
+      let cy = rawCy;
+      if (wasSearching) {
+        this.resetFilters(this.motion);
+        this.predStep = identity();
+      } else {
+        if (stepLoc.scale >= 0.85 && stepLoc.scale <= 1.18 && Number.isFinite(m.step[2]) && Number.isFinite(m.step[5])) {
+          for (let i = 0; i < 8; i++) this.predStep[i] = this.predStep[i] * 0.4 + m.step[i] * 0.6;
+          this.predStep[6] *= 0.6;
+          this.predStep[7] *= 0.6;
+          this.predStep[8] = 1;
+        } else {
+          const dvx = this.vx * 0.4 + (rawCx - prevRawCx) * 0.6;
+          const dvy = this.vy * 0.4 + (rawCy - prevRawCy) * 0.6;
+          this.predStep = new Float64Array([1, 0, dvx, 0, 1, dvy, 0, 0, 1]);
+        }
+
+        if (this.o.model === 'affine' || this.o.model === 'perspective') {
+          for (let i = 0; i < 8; i++) this.motion[i] = this.fQuad[i].filter(this.motion[i]);
+          cx = quadCx(this.motion);
+          cy = quadCy(this.motion);
+        } else {
+          cx = this.fCx.filter(rawCx);
+          cy = this.fCy.filter(rawCy);
+          const s = Math.exp(this.fLogS.filter(Math.log(Math.max(0.05, rawS))));
+          const unwrappedTh = this.lastRawTh + wrapAngle(rawTh - this.lastRawTh);
+          this.lastRawTh = unwrappedTh;
+          const th = this.fTh.filter(unwrappedTh);
+          const mc = Math.cos(th) * s;
+          const ms = Math.sin(th) * s;
+          for (let i = 0; i < 4; i++) {
+            const dx = this.ref[i * 2] - this.c0x;
+            const dy = this.ref[i * 2 + 1] - this.c0y;
+            this.motion[i * 2] = cx + dx * mc - dy * ms;
+            this.motion[i * 2 + 1] = cy + dx * ms + dy * mc;
+          }
+        }
+      }
+
+      const smRoiCx = wasSearching ? stepCx : oldRoiCx + (cx - prevRawCx);
+      const smRoiCy = wasSearching ? stepCy : oldRoiCy + (cy - prevRawCy);
+      for (let i = 0; i < 4; i++) {
+        const dx = this.roi[i * 2] - oldRoiCx;
+        const dy = this.roi[i * 2 + 1] - oldRoiCy;
+        this.roi[i * 2] = smRoiCx + dx * rs;
+        this.roi[i * 2 + 1] = smRoiCy + dy * rs;
+      }
+
+      this.vx = this.vx * 0.4 + (rawCx - prevRawCx) * 0.6;
+      this.vy = this.vy * 0.4 + (rawCy - prevRawCy) * 0.6;
+    }
+
+    let k = 0;
+    for (let i = 0; i < this.n; i++) {
+      if (m.status[i] !== POINT_INLIER && m.status[i] !== POINT_RESCUED) continue;
+      const x = m.fwdGlobal[i * 2];
+      const y = m.fwdGlobal[i * 2 + 1];
+      if (!pointInEllipse(this.roi, x, y)) continue;
+      this.pts[k * 2] = x;
+      this.pts[k * 2 + 1] = y;
+      this.off[k * 2] = this.off[i * 2];
+      this.off[k * 2 + 1] = this.off[i * 2 + 1];
+      this.normals[k * 2] = this.normals[i * 2];
+      this.normals[k * 2 + 1] = this.normals[i * 2 + 1];
+      this.weights[k] = this.weights[i];
+      this.age[k] = Math.min(60000, this.age[i] + 1);
+      k++;
+    }
+    this.n = k;
+    this.prevCrop = currCrop;
+    this.searching = 0;
+
+    if (k < Math.ceil(this.o.maxDots * 0.78) && (this.frameNo % 4 === 0 || k < Math.ceil(this.o.maxDots * 0.5))) {
+      this.seedEdges(f, currCrop, mask, this.o.maxDots - k);
+    }
+  }
+
+  private shiftAll(dx: number, dy: number) {
+    for (let i = 0; i < 4; i++) {
+      this.roi[i * 2] += dx;
+      this.roi[i * 2 + 1] += dy;
+      this.motion[i * 2] += dx;
+      this.motion[i * 2 + 1] += dy;
+    }
+    this.M = mul(new Float64Array([1, 0, dx, 0, 1, dy, 0, 0, 1]), this.M);
+    this.predStep = identity();
+    this.resetFilters(this.motion);
+  }
+
+  private out(state: 0 | 1, conf: number, lost: boolean, points: Float32Array | null): StepOut {
+    return { quad: Array.from(this.motion), roi: Array.from(this.roi), conf, state, lost, points };
+  }
+
+  step(f: TrackerFrame): StepOut {
+    this.frameNo++;
+    const cx = quadCx(this.roi);
+    const cy = quadCy(this.roi);
+    const qSize = quadSize(this.roi);
+    const gone = cx < -0.04 * f.w || cy < -0.04 * f.h || cx > 1.04 * f.w || cy > 1.04 * f.h;
+
+    const searchPad = this.searching > 0 ? Math.min(140, this.searching * 12) : 0;
+    const currCrop = this.makeCrop(f, cx + this.vx, cy + this.vy, qSize, searchPad);
+
+    let m = this.solve(currCrop, null);
+
+    if (!m.ok) {
+      this.searching++;
+      this.vx *= 0.5;
+      this.vy *= 0.5;
+
+      const tpl = this.tplRecent ?? this.tplInit;
+      if (tpl && !gone) {
+        const t = this.extractCropPatch(currCrop, this.motion);
+        const size = quadSize(t.sq);
+        const radius = Math.min(Math.max(currCrop.pyr[t.lvl].w, currCrop.pyr[t.lvl].h) * 0.42, size * (0.8 + 0.06 * this.searching) + 8);
+        let hit = searchTemplate(currCrop.pyr[t.lvl], t.sq, tpl, TPL_SIZE, radius, Math.max(2, size / 10));
+        if (hit.score < 0.55 && this.tplInit && this.tplInit !== tpl) {
+          const hitInit = searchTemplate(currCrop.pyr[t.lvl], t.sq, this.tplInit, TPL_SIZE, radius, Math.max(2, size / 10));
+          if (hitInit.score > hit.score) hit = hitInit;
+        }
+        if (hit.score >= 0.56) {
+          const sc = 1 << t.lvl;
+          const again = this.solve(currCrop, [hit.dx * sc, hit.dy * sc]);
+          if (again.ok) {
+            m = again;
+          } else {
+            this.shiftAll(hit.dx * sc, hit.dy * sc);
+            this.n = 0;
+            this.age = new Uint16Array(0);
+            this.seedEdges(f, currCrop, f.mask, this.o.maxDots);
+            this.prevCrop = currCrop;
+            this.searching = 0;
+            return this.out(0, Math.min(1, hit.score * 0.85), false, this.initialPoints());
+          }
+        }
+      }
+      if (!m.ok) return this.out(1, 0, gone || this.searching > 30, m.points);
+    }
+
+    this.accept(f, currCrop, f.mask, m);
+
+    let conf = Math.min(1, 0.35 + 0.65 * Math.min(1, m.geo * 1.15) * Math.min(1, m.inliers / 8));
+    if (this.tplInit) {
+      const t = this.extractCropPatch(currCrop, this.motion);
+      if (t.std > 1.2) {
+        const nccInit = correlate(t.patch, this.tplInit);
+        const nccRecent = this.tplRecent ? correlate(t.patch, this.tplRecent) : nccInit;
+        const ncc = Math.max(nccInit, nccRecent * 0.94);
+        conf = 0.68 * conf + 0.32 * Math.max(0, ncc);
+        this.unlike = ncc < 0.08 ? this.unlike + 1 : 0;
+        if (this.unlike >= 5) {
+          this.unlike = 0;
+          this.searching = 1;
+          return this.out(1, 0, false, m.points);
+        }
+        // Gently adapt recent template when tracking is confident so lighting/angle shifts don't accumulate mismatch
+        if (conf >= 0.72 && ncc >= 0.45 && this.tplRecent) {
+          let sq = 0;
+          for (let i = 0; i < this.tplRecent.length; i++) {
+            const v = this.tplRecent[i] * 0.88 + t.patch[i] * 0.12;
+            this.tplRecent[i] = v;
+            sq += v * v;
+          }
+          const invN = sq > 1e-6 ? 1 / Math.sqrt(sq) : 1;
+          for (let i = 0; i < this.tplRecent.length; i++) this.tplRecent[i] *= invN;
+        }
+      }
+    }
+
+    return this.out(0, conf, gone, m.points);
+  }
+}
