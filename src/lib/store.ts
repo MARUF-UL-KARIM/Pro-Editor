@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import type { AnimProp, Asset, Clip, Ease, Keyframe, PanelId, Project, Track, TrackKind, Word } from '../types';
-import { DEFAULT_FILTERS, DEFAULT_STYLE } from './defaults';
+import { DEFAULT_BORDER, DEFAULT_CROP, DEFAULT_EFFECT, DEFAULT_FILTERS, DEFAULT_SHADOW, DEFAULT_SHAPE_MASK, DEFAULT_STYLE } from './defaults';
 import { clamp, EASE, EPS, lerp, uid } from './util';
 
 export const MIN_CLIP = 0.05;
@@ -29,18 +29,29 @@ export function makeClip(p: Partial<Clip> & Pick<Clip, 'type' | 'trackId'>): Cli
     transitionIn: null,
     animIn: 'none',
     animOut: 'none',
+    animLoop: 'none',
     animDur: 0.35,
     volume: 1,
+    pan: 0,
     muted: false,
     fadeIn: 0,
     fadeOut: 0,
     denoise: false,
     enhance: false,
     normalize: false,
+    voiceEffect: 'none',
+    speedRamp: 'none',
+    reversed: false,
+    flipV: false,
     text: '',
     ...p,
     filters: { ...DEFAULT_FILTERS, ...(p.filters ?? {}) },
     chroma: { enabled: false, color: '#00d639', similarity: 0.22, smoothness: 0.1, ...(p.chroma ?? {}) },
+    crop: { ...DEFAULT_CROP, ...(p.crop ?? {}) },
+    shapeMask: { ...DEFAULT_SHAPE_MASK, ...(p.shapeMask ?? {}) },
+    effect: { ...DEFAULT_EFFECT, ...(p.effect ?? {}) },
+    border: { ...DEFAULT_BORDER, ...(p.border ?? {}) },
+    shadow: { ...DEFAULT_SHADOW, ...(p.shadow ?? {}) },
     keyframes: p.keyframes ?? {},
     style: { ...DEFAULT_STYLE, ...(p.style ?? {}) },
   };
@@ -55,8 +66,14 @@ export function emptyProject(): Project {
     height: 1920,
     fps: 30,
     background: '#000000',
+    bgMode: 'solid',
+    bgColor2: '#1a1b24',
+    bgAngle: 135,
+    bgBlur: 45,
+    markers: [],
     tracks: [
       { id: uid('t_'), kind: 'text', name: 'Text 1', muted: false, hidden: false, locked: false },
+      { id: uid('t_'), kind: 'video', name: 'Overlay 1', muted: false, hidden: false, locked: false },
       { id: uid('t_'), kind: 'video', name: 'Main', muted: false, hidden: false, locked: false },
       { id: uid('t_'), kind: 'audio', name: 'Audio 1', muted: false, hidden: false, locked: false },
     ],
@@ -136,10 +153,45 @@ function resolvePlacement(clips: Clip[], id: string): Clip[] {
   return clips.map((c) => (c.id === id ? { ...c, start } : shifts.has(c.id) ? { ...c, start: shifts.get(c.id)! } : c));
 }
 
-function newTrack(p: Project, kind: TrackKind): [Project, Track] {
-  const n = p.tracks.filter((t) => t.kind === kind).length + 1;
+function nextTrackName(p: Project, kind: TrackKind): string {
   const label = kind === 'video' ? 'Overlay' : kind === 'text' ? 'Text' : 'Audio';
-  const track: Track = { id: uid('t_'), kind, name: `${label} ${kind === 'video' ? n - 1 || 1 : n}`, muted: false, hidden: false, locked: false };
+  let i = 1;
+  while (p.tracks.some((t) => t.name === `${label} ${i}`)) i++;
+  return `${label} ${i}`;
+}
+
+function pruneEmptyTracks(p: Project): Project {
+  const used = new Set(p.clips.map((c) => c.trackId));
+  const videoTracks = p.tracks.filter((t) => t.kind === 'video');
+  const mainId = (videoTracks.find((t) => t.name === 'Main') ?? videoTracks[videoTracks.length - 1])?.id;
+
+  const overlays = p.tracks.filter((t) => t.kind === 'video' && t.id !== mainId);
+  const keepOverlayFallback = overlays.some((t) => used.has(t.id))
+    ? undefined
+    : (overlays.find((t) => t.name === 'Overlay 1') ?? overlays[overlays.length - 1])?.id;
+
+  const texts = p.tracks.filter((t) => t.kind === 'text' && !t.name.startsWith('Captions'));
+  const keepTextFallback = texts.some((t) => used.has(t.id))
+    ? undefined
+    : (texts.find((t) => t.name === 'Text 1') ?? texts[0])?.id;
+
+  const audios = p.tracks.filter((t) => t.kind === 'audio');
+  const keepAudioFallback = audios.some((t) => used.has(t.id))
+    ? undefined
+    : (audios.find((t) => t.name === 'Audio 1') ?? audios[0])?.id;
+
+  const keep = new Set<string>();
+  if (mainId) keep.add(mainId);
+  if (keepOverlayFallback) keep.add(keepOverlayFallback);
+  if (keepTextFallback) keep.add(keepTextFallback);
+  if (keepAudioFallback) keep.add(keepAudioFallback);
+
+  const tracks = p.tracks.filter((t) => used.has(t.id) || keep.has(t.id));
+  return tracks.length === p.tracks.length ? p : { ...p, tracks };
+}
+
+function newTrack(p: Project, kind: TrackKind): [Project, Track] {
+  const track: Track = { id: uid('t_'), kind, name: nextTrackName(p, kind), muted: false, hidden: false, locked: false };
   const tracks = [...p.tracks];
   if (kind === 'text') tracks.unshift(track);
   else if (kind === 'audio') tracks.push(track);
@@ -163,13 +215,20 @@ function splitClip(c: Clip, t: number): [Clip, Clip] | null {
     lk[prop] = [...kfs.filter((k) => k.t < local - EPS), { t: local, v, ease: 'linear' }];
     rk[prop] = [{ t: 0, v, ease: kfs.filter((k) => k.t <= local).pop()?.ease ?? 'linear' }, ...kfs.filter((k) => k.t > local + EPS).map((k) => ({ ...k, t: k.t - local }))];
   }
-  const left: Clip = { ...c, duration: local, fadeOut: 0, animOut: 'none', keyframes: lk };
+  const left: Clip = {
+    ...c,
+    duration: local,
+    inPoint: isMedia(c) && c.reversed ? c.inPoint + (c.duration - local) * c.speed : c.inPoint,
+    fadeOut: 0,
+    animOut: 'none',
+    keyframes: lk,
+  };
   const right: Clip = {
     ...c,
     id: uid('c_'),
     start: t,
     duration: c.duration - local,
-    inPoint: isMedia(c) ? c.inPoint + local * c.speed : 0,
+    inPoint: isMedia(c) ? (c.reversed ? c.inPoint : c.inPoint + local * c.speed) : 0,
     fadeIn: 0,
     animIn: 'none',
     transitionIn: null,
@@ -232,6 +291,7 @@ export interface State {
   jobs: Job[];
   exportOpen: boolean;
   clipboard: Clip[];
+  copiedAttrs: Partial<Clip> | null;
   loaded: boolean;
   savedAt: number;
 
@@ -245,6 +305,7 @@ export interface State {
   select: (ids: string[], additive?: boolean) => void;
   setZoom: (z: number) => void;
   setPanel: (p: PanelId) => void;
+  setCopiedAttrs: (attrs: Partial<Clip> | null) => void;
   toast: (msg: string, kind?: Toast['kind']) => void;
   setJob: (id: string, label: string, progress?: number | null) => void;
   clearJob: (id: string) => void;
@@ -252,8 +313,9 @@ export interface State {
   addAsset: (a: Asset) => void;
   patchAsset: (id: string, patch: Partial<Asset>) => void;
   removeAsset: (id: string) => void;
-  addClipFromAsset: (assetId: string, opts?: { at?: number; trackId?: string; patch?: Partial<Clip> }) => string | null;
+  addClipFromAsset: (assetId: string, opts?: { at?: number; trackId?: string; overlay?: boolean; patch?: Partial<Clip> }) => string | null;
   addTextClip: (p?: Partial<Clip>) => string;
+  addAdjustmentClip: (p?: Partial<Clip>) => string;
   addCaptions: (caps: { start: number; end: number; text: string; words?: Word[] }[], base: Partial<Clip>, replace: boolean) => number;
 
   updateClip: (id: string, patch: Partial<Clip>, opts?: CommitOpts) => void;
@@ -271,13 +333,30 @@ export interface State {
   copy: () => void;
   paste: () => void;
   trimToPlayhead: (side: 'start' | 'end') => void;
+  clipEdgeAction: (
+    id: string,
+    action:
+      | 'extendClipStart'
+      | 'extendTimelineStart'
+      | 'moveClipStart'
+      | 'moveTimelineStart'
+      | 'extendClipEnd'
+      | 'extendTimelineEnd'
+      | 'moveClipEnd'
+      | 'moveTimelineEnd',
+  ) => void;
+  moveClipLayer: (id: string, dir: -1 | 1) => void;
   replaceClipWith: (id: string, parts: Clip[]) => void;
 
   addTrack: (kind: TrackKind) => string;
   removeTrack: (id: string) => void;
+  moveTrack: (id: string, dir: -1 | 1) => void;
+  closeTrackGaps: (trackId: string) => void;
   patchTrack: (id: string, patch: Partial<Track>) => void;
+  toggleMarker: (t?: number) => void;
+  clearMarkers: () => void;
   setCanvas: (w: number, h: number) => void;
-  patchProject: (patch: Partial<Pick<Project, 'name' | 'fps' | 'background'>>) => void;
+  patchProject: (patch: Partial<Pick<Project, 'name' | 'fps' | 'background' | 'bgMode' | 'bgColor2' | 'bgAngle' | 'bgBlur' | 'markers'>>) => void;
   newProject: () => void;
   loadProject: (p: Project) => void;
 }
@@ -309,6 +388,7 @@ export const useStore = create<State>((set, get) => ({
   jobs: [],
   exportOpen: false,
   clipboard: [],
+  copiedAttrs: null,
   loaded: false,
   savedAt: 0,
 
@@ -329,7 +409,7 @@ export const useStore = create<State>((set, get) => ({
         let clips = p.clips;
         const moved = clips.filter((c) => ids.includes(c.id)).sort((a, b) => a.start - b.start);
         for (const m of moved) clips = resolvePlacement(clips, m.id);
-        return { ...p, clips };
+        return pruneEmptyTracks({ ...p, clips });
       },
       { history: false },
     ),
@@ -358,6 +438,7 @@ export const useStore = create<State>((set, get) => ({
     }),
   setZoom: (z) => set({ zoom: clamp(z, 4, 600) }),
   setPanel: (panel) => set({ panel }),
+  setCopiedAttrs: (copiedAttrs) => set({ copiedAttrs }),
   toast: (msg, kind = 'info') => {
     const id = uid('n_');
     set((s) => ({ toasts: [...s.toasts.slice(-3), { id, msg, kind }] }));
@@ -370,7 +451,7 @@ export const useStore = create<State>((set, get) => ({
   addAsset: (a) => get().commit((p) => ({ ...p, assets: [...p.assets, a] }), { history: false }),
   patchAsset: (id, patch) => get().commit((p) => ({ ...p, assets: p.assets.map((a) => (a.id === id ? { ...a, ...patch } : a)) }), { history: false }),
   removeAsset: (id) => {
-    get().commit((p) => ({ ...p, assets: p.assets.filter((a) => a.id !== id), clips: p.clips.filter((c) => c.assetId !== id) }));
+    get().commit((p) => pruneEmptyTracks({ ...p, assets: p.assets.filter((a) => a.id !== id), clips: p.clips.filter((c) => c.assetId !== id) }));
     set((s) => ({ selection: s.selection.filter((i) => s.project.clips.some((c) => c.id === i)) }));
   },
 
@@ -383,11 +464,20 @@ export const useStore = create<State>((set, get) => ({
     const duration = opts.patch?.duration ?? (asset.kind === 'image' ? 4 : Math.max(MIN_CLIP, asset.duration));
     let project = s.project;
     let start = opts.at;
-    let track = opts.trackId ? project.tracks.find((t) => t.id === opts.trackId && t.kind === kind && !t.locked) : undefined;
-    const ofKind = project.tracks.filter((t) => t.kind === kind && !t.locked);
+    let track = opts.trackId ? project.tracks.find((t) => t.id === opts.trackId && !t.locked && (kind === 'audio' ? t.kind === 'audio' : t.kind !== 'audio')) : undefined;
+    if (track && opts.overlay && !isFree(project.clips, track.id, start ?? s.time, duration)) track = undefined;
+    const allKind = project.tracks.filter((t) => t.kind === kind);
+    const mainTrack = kind === 'video' ? (allKind.find((t) => t.name === 'Main') ?? allKind[allKind.length - 1]) : undefined;
+    const mainVideoId = mainTrack?.id;
+    const ofKind = allKind.filter((t) => !t.locked);
     if (!track) {
-      if (kind === 'video' && start === undefined) {
-        track = ofKind[ofKind.length - 1];
+      if (opts.overlay && kind === 'video') {
+        const at = start ?? s.time;
+        start = at;
+        const overlayTracks = ofKind.filter((t) => t.id !== mainVideoId);
+        track = [...overlayTracks].reverse().find((t) => isFree(project.clips, t.id, at, duration));
+      } else if (kind === 'video' && start === undefined) {
+        track = ofKind.find((t) => t.id === mainVideoId) ?? ofKind[ofKind.length - 1];
         if (track) start = trackEnd(project.clips, track.id);
       } else {
         const at = start ?? s.time;
@@ -401,13 +491,24 @@ export const useStore = create<State>((set, get) => ({
         track = nt;
         start = start ?? 0;
       }
-    } else if (start === undefined) start = trackEnd(project.clips, track.id);
-    const firstVisual = kind === 'video' && !project.clips.some((c) => c.type === 'video' || c.type === 'image');
-    const clip = makeClip({ type: asset.kind, assetId, name: asset.name, trackId: track.id, start: Math.max(0, start ?? 0), duration, ...(opts.patch ?? {}) });
+    } else if (start === undefined) start = opts.overlay ? s.time : trackEnd(project.clips, track.id);
+    const hasMainVisual = project.clips.some((c) => c.type === 'video' || c.type === 'image');
+    const isOverlayTrack = kind === 'video' && mainVideoId !== undefined && track.id !== mainVideoId;
+    const defaultScale = (opts.overlay || isOverlayTrack) && hasMainVisual ? 0.5 : 1;
+    const clip = makeClip({
+      type: asset.kind,
+      assetId,
+      name: asset.name,
+      trackId: track.id,
+      start: Math.max(0, start ?? 0),
+      duration,
+      scale: defaultScale,
+      ...(opts.patch ?? {}),
+    });
     const base = project;
     s.commit((p) => {
       let np = p === s.project ? base : p;
-      if (firstVisual) {
+      if (!hasMainVisual && kind === 'video') {
         const dims = fitCanvasToAsset(asset);
         if (dims) np = { ...np, ...dims };
       }
@@ -422,13 +523,37 @@ export const useStore = create<State>((set, get) => ({
     let project = s.project;
     const duration = p.duration ?? 3;
     const start = p.start ?? s.time;
-    let track = p.trackId ? project.tracks.find((t) => t.id === p.trackId) : project.tracks.filter((t) => t.kind === 'text' && !t.locked && !t.name.startsWith('Captions')).reverse().find((t) => isFree(project.clips, t.id, start, duration));
+    const reqTrack = p.trackId ? project.tracks.find((t) => t.id === p.trackId && !t.locked) : undefined;
+    let track = reqTrack && isFree(project.clips, reqTrack.id, start, duration) ? reqTrack : project.tracks.filter((t) => t.kind === 'text' && !t.locked && !t.name.startsWith('Captions')).reverse().find((t) => isFree(project.clips, t.id, start, duration));
     if (!track) {
       const [np, nt] = newTrack(project, 'text');
       project = np;
       track = nt;
     }
     const clip = makeClip({ text: 'Your text', name: 'Text', ...p, type: 'text', trackId: track.id, start, duration });
+    const base = project;
+    s.commit((cur) => {
+      const np = cur === s.project ? base : cur;
+      return { ...np, clips: resolvePlacement([...np.clips, clip], clip.id) };
+    });
+    set({ selection: [clip.id] });
+    return clip.id;
+  },
+
+  addAdjustmentClip: (p = {}) => {
+    const s = get();
+    let project = s.project;
+    const duration = p.duration ?? 4;
+    const start = p.start ?? s.time;
+    const ofKind = project.tracks.filter((t) => t.kind === 'video' && !t.locked);
+    const overlayTracks = ofKind.slice(0, Math.max(0, ofKind.length - 1));
+    let track = p.trackId ? project.tracks.find((t) => t.id === p.trackId) : [...overlayTracks].reverse().find((t) => isFree(project.clips, t.id, start, duration));
+    if (!track) {
+      const [np, nt] = newTrack(project, 'video');
+      project = np;
+      track = nt;
+    }
+    const clip = makeClip({ name: 'Adjustment', ...p, type: 'adjustment', trackId: track.id, start, duration });
     const base = project;
     s.commit((cur) => {
       const np = cur === s.project ? base : cur;
@@ -559,23 +684,34 @@ export const useStore = create<State>((set, get) => ({
         if (edge === 'l') {
           const prevEnd = others.reduce((m, o) => (o.start < orig.start ? Math.max(m, clipEnd(o)) : m), 0);
           let minStart = prevEnd;
-          if (media) minStart = Math.max(minStart, orig.start - orig.inPoint / orig.speed);
+          if (media) {
+            if (orig.reversed && asset) minStart = Math.max(minStart, orig.start - Math.max(0, asset.duration - (orig.inPoint + orig.duration * orig.speed)) / orig.speed);
+            else if (!orig.reversed) minStart = Math.max(minStart, orig.start - orig.inPoint / orig.speed);
+          }
           const ns = clamp(t, minStart, clipEnd(orig) - MIN_CLIP);
           const d = ns - orig.start;
           return mapClips(p, [orig.id], (c) => ({
             ...c,
             start: ns,
             duration: orig.duration - d,
-            inPoint: media ? Math.max(0, orig.inPoint + d * orig.speed) : 0,
+            inPoint: media ? (orig.reversed ? orig.inPoint : Math.max(0, orig.inPoint + d * orig.speed)) : 0,
             keyframes: shiftKeyframes(orig.keyframes, -d),
             words: shiftWords(orig.words, -d),
           }));
         }
         const nextStart = others.reduce((m, o) => (o.start >= clipEnd(orig) - EPS ? Math.min(m, o.start) : m), Infinity);
         let maxEnd = nextStart;
-        if (media && asset) maxEnd = Math.min(maxEnd, orig.start + (asset.duration - orig.inPoint) / orig.speed);
+        if (media && asset) {
+          if (orig.reversed) maxEnd = Math.min(maxEnd, clipEnd(orig) + orig.inPoint / orig.speed);
+          else maxEnd = Math.min(maxEnd, orig.start + (asset.duration - orig.inPoint) / orig.speed);
+        }
         const ne = clamp(t, orig.start + MIN_CLIP, Math.max(orig.start + MIN_CLIP, maxEnd));
-        return mapClips(p, [orig.id], (c) => ({ ...c, duration: ne - orig.start }));
+        const newDur = ne - orig.start;
+        return mapClips(p, [orig.id], (c) => ({
+          ...c,
+          duration: newDur,
+          inPoint: media && orig.reversed ? Math.max(0, orig.inPoint + (orig.duration - newDur) * orig.speed) : orig.inPoint,
+        }));
       },
       { history: false },
     ),
@@ -618,7 +754,7 @@ export const useStore = create<State>((set, get) => ({
           return shift ? { ...c, start: Math.max(0, c.start - shift) } : c;
         });
       }
-      return { ...p, clips };
+      return pruneEmptyTracks({ ...p, clips });
     });
     set((st) => ({ selection: st.selection.filter((i) => !ids.includes(i)) }));
   },
@@ -678,11 +814,210 @@ export const useStore = create<State>((set, get) => ({
     if (!targets.length) return;
     s.commit((p) =>
       mapClips(p, targets, (c) => {
-        if (side === 'end') return { ...c, duration: t - c.start };
+        if (side === 'end') {
+          const newDur = t - c.start;
+          return { ...c, duration: newDur, inPoint: isMedia(c) && c.reversed ? c.inPoint + (c.duration - newDur) * c.speed : c.inPoint };
+        }
         const d = t - c.start;
-        return { ...c, start: t, duration: c.duration - d, inPoint: isMedia(c) ? c.inPoint + d * c.speed : 0, keyframes: shiftKeyframes(c.keyframes, -d), words: shiftWords(c.words, -d) };
+        return {
+          ...c,
+          start: t,
+          duration: c.duration - d,
+          inPoint: isMedia(c) ? (c.reversed ? c.inPoint : c.inPoint + d * c.speed) : 0,
+          keyframes: shiftKeyframes(c.keyframes, -d),
+          words: shiftWords(c.words, -d),
+        };
       }),
     );
+  },
+
+  clipEdgeAction: (id, action) => {
+    const s = get();
+    const clip = s.project.clips.find((c) => c.id === id);
+    if (!clip) return;
+    const tlEnd = projectDuration(s.project);
+    const videoTracks = s.project.tracks.filter((t) => t.kind === 'video');
+    const mainTrack = videoTracks.find((t) => t.name === 'Main') ?? videoTracks[videoTracks.length - 1];
+    const refPool = s.project.clips
+      .filter((c) => c.id !== clip.id && c.trackId !== clip.trackId && (c.type === 'video' || c.type === 'image'))
+      .sort((a, b) => {
+        const aMain = mainTrack && a.trackId === mainTrack.id ? 0 : 1;
+        const bMain = mainTrack && b.trackId === mainTrack.id ? 0 : 1;
+        return aMain !== bMain ? aMain - bMain : a.start - b.start;
+      });
+    const isStart = action.endsWith('Start');
+    const others = s.project.clips.filter((c) => c.trackId === clip.trackId && c.id !== clip.id);
+    const asset = clip.assetId ? s.project.assets.find((a) => a.id === clip.assetId) : undefined;
+    const media = isMedia(clip);
+
+    if (isStart) {
+      const covering =
+        refPool.find((r) => r.start < clip.start - EPS && clipEnd(r) > clip.start - EPS) ??
+        refPool.find((r) => r.start <= clip.start + EPS && clipEnd(r) > clip.start + EPS) ??
+        refPool.find((r) => r.start <= s.time + EPS && clipEnd(r) > s.time + EPS) ??
+        [...refPool].reverse().find((r) => r.start < clip.start - EPS) ??
+        refPool[0];
+      const targetClipStart = covering ? covering.start : 0;
+      const targetStart = action === 'extendTimelineStart' || action === 'moveTimelineStart' ? 0 : targetClipStart;
+
+      if (action === 'moveClipStart' || action === 'moveTimelineStart') {
+        const nextStart = Math.max(0, targetStart);
+        s.commit((p) => ({
+          ...p,
+          clips: resolvePlacement(
+            p.clips.map((c) => (c.id === id ? { ...c, start: nextStart } : c)),
+            id,
+          ),
+        }));
+        return;
+      }
+
+      if (targetStart >= clipEnd(clip) - MIN_CLIP) {
+        s.toast('Clip already starts before that point');
+        return;
+      }
+      const prevEnd = others.reduce((m, o) => (o.start < clip.start + EPS ? Math.max(m, clipEnd(o)) : m), 0);
+      let minStart = prevEnd;
+      if (media) {
+        if (clip.reversed && asset) minStart = Math.max(minStart, clip.start - Math.max(0, asset.duration - (clip.inPoint + clip.duration * clip.speed)) / clip.speed);
+        else if (!clip.reversed) minStart = Math.max(minStart, clip.start - clip.inPoint / clip.speed);
+      }
+      const finalStart = clamp(targetStart, minStart, clipEnd(clip) - MIN_CLIP);
+      const d = finalStart - clip.start;
+      if (Math.abs(d) < 0.005) {
+        if (media && minStart > targetStart + 0.05 && minStart > prevEnd + 0.05) s.toast('Reached start of source media');
+        return;
+      }
+      s.commit((p) =>
+        mapClips(p, [id], (c) => ({
+          ...c,
+          start: finalStart,
+          duration: c.duration - d,
+          inPoint: media ? (c.reversed ? c.inPoint : Math.max(0, c.inPoint + d * c.speed)) : 0,
+          keyframes: shiftKeyframes(c.keyframes, -d),
+          words: shiftWords(c.words, -d),
+        })),
+      );
+      return;
+    }
+
+    const covering =
+      refPool.find((r) => r.start <= clip.start + EPS && clipEnd(r) > clip.start + EPS) ??
+      refPool.find((r) => r.start <= s.time + EPS && clipEnd(r) > s.time + EPS) ??
+      refPool.find((r) => clipEnd(r) > clipEnd(clip) + EPS) ??
+      refPool[refPool.length - 1];
+    const targetClipEnd = covering ? clipEnd(covering) : tlEnd;
+    const targetEnd = action === 'extendTimelineEnd' || action === 'moveTimelineEnd' ? tlEnd : targetClipEnd;
+
+    if (action === 'moveClipEnd' || action === 'moveTimelineEnd') {
+      const nextStart = Math.max(0, targetEnd - clip.duration);
+      s.commit((p) => ({
+        ...p,
+        clips: resolvePlacement(
+          p.clips.map((c) => (c.id === id ? { ...c, start: nextStart } : c)),
+          id,
+        ),
+      }));
+      return;
+    }
+
+    if (targetEnd <= clip.start + MIN_CLIP) {
+      s.toast('Clip already reaches past that end point');
+      return;
+    }
+    const nextStart = others.reduce((m, o) => (o.start >= clipEnd(clip) - EPS ? Math.min(m, o.start) : m), Infinity);
+    let maxEnd = nextStart;
+    if (media && asset) {
+      maxEnd = clip.reversed ? Math.min(maxEnd, clipEnd(clip) + clip.inPoint / clip.speed) : Math.min(maxEnd, clip.start + (asset.duration - clip.inPoint) / clip.speed);
+    }
+    const finalEnd = clamp(targetEnd, clip.start + MIN_CLIP, Math.max(clip.start + MIN_CLIP, maxEnd));
+    const newDur = finalEnd - clip.start;
+    if (Math.abs(newDur - clip.duration) < 0.005) {
+      if (media && asset && maxEnd < targetEnd - 0.05) s.toast('Reached end of source media');
+      return;
+    }
+    s.commit((p) =>
+      mapClips(p, [id], (c) => ({
+        ...c,
+        duration: newDur,
+        inPoint: media && c.reversed ? Math.max(0, c.inPoint + (c.duration - newDur) * c.speed) : c.inPoint,
+      })),
+    );
+  },
+
+  moveClipLayer: (id, dir) => {
+    const s = get();
+    const clip = s.project.clips.find((c) => c.id === id);
+    if (!clip) return;
+    const isAudio = clip.type === 'audio';
+    const curIdx = s.project.tracks.findIndex((t) => t.id === clip.trackId);
+    if (curIdx < 0) return;
+
+    let targetTrack: Track | undefined;
+    for (let i = curIdx + dir; i >= 0 && i < s.project.tracks.length; i += dir) {
+      const tr = s.project.tracks[i];
+      if (!tr.locked && (isAudio ? tr.kind === 'audio' : tr.kind !== 'audio')) {
+        targetTrack = tr;
+        break;
+      }
+    }
+
+    if (targetTrack) {
+      const tid = targetTrack.id;
+      s.commit((p) =>
+        pruneEmptyTracks({
+          ...p,
+          clips: resolvePlacement(
+            p.clips.map((c) => (c.id === id ? { ...c, trackId: tid } : c)),
+            id,
+          ),
+        }),
+      );
+      s.toast(`Moved to ${targetTrack.name}`, 'ok');
+      return;
+    }
+
+    // At top/bottom edge of compatible tracks: create a new layer above (dir === -1) or below Main (dir === 1)
+    if (isAudio) {
+      s.commit((p) => {
+        const [np, nt] = newTrack(p, 'audio');
+        return pruneEmptyTracks({
+          ...np,
+          clips: resolvePlacement(
+            np.clips.map((c) => (c.id === id ? { ...c, trackId: nt.id } : c)),
+            id,
+          ),
+        });
+      });
+      return;
+    }
+
+    const otherClipsOnCur = s.project.clips.some((c) => c.trackId === clip.trackId && c.id !== id);
+    if (dir === 1 && !otherClipsOnCur && s.project.tracks[curIdx].name !== 'Main') {
+      s.toast('Already on bottom visual layer');
+      return;
+    }
+
+    s.commit((p) => {
+      const tk: TrackKind = clip.type === 'text' ? 'text' : 'video';
+      const track: Track = { id: uid('t_'), kind: tk, name: nextTrackName(p, tk), muted: false, hidden: false, locked: false };
+      const tracks = [...p.tracks];
+      if (dir === -1) {
+        tracks.unshift(track);
+      } else {
+        const firstAudio = tracks.findIndex((t) => t.kind === 'audio');
+        tracks.splice(firstAudio >= 0 ? firstAudio : tracks.length, 0, track);
+      }
+      return pruneEmptyTracks({
+        ...p,
+        tracks,
+        clips: resolvePlacement(
+          p.clips.map((c) => (c.id === id ? { ...c, trackId: track.id } : c)),
+          id,
+        ),
+      });
+    });
+    s.toast(dir === -1 ? 'Moved to new top layer' : 'Moved to new lower layer', 'ok');
   },
 
   replaceClipWith: (id, parts) => {
@@ -694,7 +1029,7 @@ export const useStore = create<State>((set, get) => ({
       const clips = p.clips
         .filter((c) => c.id !== id)
         .map((c) => (c.trackId === old.trackId && c.start >= clipEnd(old) - EPS ? { ...c, start: Math.max(0, c.start - removed) } : c));
-      return { ...p, clips: [...clips, ...parts] };
+      return pruneEmptyTracks({ ...p, clips: [...clips, ...parts] });
     });
     set({ selection: parts.length ? [parts[0].id] : [] });
   },
@@ -719,11 +1054,53 @@ export const useStore = create<State>((set, get) => ({
     s.commit((p) => ({ ...p, tracks: p.tracks.filter((t) => t.id !== id), clips: p.clips.filter((c) => c.trackId !== id) }));
     set((st) => ({ selection: st.selection.filter((i) => st.project.clips.some((c) => c.id === i)) }));
   },
+  moveTrack: (id, dir) => {
+    get().commit((p) => {
+      const i = p.tracks.findIndex((t) => t.id === id);
+      if (i < 0) return p;
+      const j = i + dir;
+      if (j < 0 || j >= p.tracks.length) return p;
+      const aAudio = p.tracks[i].kind === 'audio';
+      const bAudio = p.tracks[j].kind === 'audio';
+      if (aAudio !== bAudio) return p;
+      const tracks = [...p.tracks];
+      const [mv] = tracks.splice(i, 1);
+      tracks.splice(j, 0, mv);
+      return { ...p, tracks };
+    });
+  },
+  closeTrackGaps: (trackId) => {
+    get().commit((p) => {
+      const onTrack = p.clips.filter((c) => c.trackId === trackId).sort((a, b) => a.start - b.start);
+      if (!onTrack.length) return p;
+      let cursor = 0;
+      const nextStarts = new Map<string, number>();
+      let changed = false;
+      for (const c of onTrack) {
+        if (Math.abs(c.start - cursor) > EPS) changed = true;
+        nextStarts.set(c.id, cursor);
+        cursor += c.duration;
+      }
+      if (!changed) return p;
+      return { ...p, clips: p.clips.map((c) => (nextStarts.has(c.id) ? { ...c, start: nextStarts.get(c.id)! } : c)) };
+    });
+  },
   patchTrack: (id, patch) => get().commit((p) => ({ ...p, tracks: p.tracks.map((t) => (t.id === id ? { ...t, ...patch } : t)) })),
+  toggleMarker: (t) => {
+    const s = get();
+    const at = Math.max(0, Number(((t ?? s.time)).toFixed(3)));
+    s.commit((p) => {
+      const cur = p.markers ?? [];
+      const hit = cur.findIndex((m) => Math.abs(m - at) < 0.12);
+      const next = hit >= 0 ? cur.filter((_, i) => i !== hit) : [...cur, at].sort((a, b) => a - b);
+      return { ...p, markers: next };
+    });
+  },
+  clearMarkers: () => get().commit((p) => ({ ...p, markers: [] })),
   setCanvas: (width, height) => get().commit((p) => ({ ...p, width, height })),
   patchProject: (patch) => get().commit((p) => ({ ...p, ...patch }), { coalesce: 'project-meta' }),
   newProject: () => set({ project: emptyProject(), past: [], future: [], selection: [], time: 0, playing: false }),
-  loadProject: (project) => set({ project, past: [], future: [], selection: [], time: 0, playing: false }),
+  loadProject: (project) => set({ project: pruneEmptyTracks(project), past: [], future: [], selection: [], time: 0, playing: false }),
 }));
 
 export const getState = () => useStore.getState();

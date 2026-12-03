@@ -1,5 +1,6 @@
-import { AudioLines, Film, HardDrive, Image as ImageIcon, Plus, Trash2, Upload } from 'lucide-react';
+import { AudioLines, Film, HardDrive, Image as ImageIcon, Layers, Plus, Trash2, Upload } from 'lucide-react';
 import { useState } from 'react';
+import { addColorMatte } from '../../lib/actions';
 import { importFile } from '../../lib/media';
 import { runtime } from '../../lib/runtime';
 import { generateSampleClip } from '../../lib/sampleClip';
@@ -7,6 +8,8 @@ import { getState, useStore } from '../../lib/store';
 import { formatBytes, formatClock } from '../../lib/util';
 import type { Asset } from '../../types';
 import { Btn, cx, PanelHeader } from '../ui';
+
+const MATTE_SWATCHES = ['#000000', '#ffffff', '#1d4ed8', '#dc2626', '#16a34a'];
 
 function AssetCard({ asset }: { asset: Asset }) {
   const tick = useStore((s) => s.mediaTick);
@@ -48,6 +51,16 @@ function AssetCard({ asset }: { asset: Asset }) {
           </span>
           <span className="block text-[10px] text-faint">{formatBytes(asset.size)}</span>
         </span>
+        {asset.kind !== 'audio' && !missing && (
+          <button
+            type="button"
+            title="Add as Overlay / Picture-in-Picture at playhead"
+            onClick={() => getState().addClipFromAsset(asset.id, { overlay: true })}
+            className="flex h-6 shrink-0 items-center gap-0.5 rounded-md bg-ink px-1.5 text-[10px] font-medium text-accent shadow-[inset_0_0_0_1px_var(--color-line)] hover:bg-hover"
+          >
+            <Layers size={10} /> PiP
+          </button>
+        )}
         <button
           type="button"
           aria-label="Remove from project"
@@ -67,6 +80,7 @@ function AssetCard({ asset }: { asset: Asset }) {
 export function MediaPanel({ onImport }: { onImport: () => void }) {
   const assets = useStore((s) => s.project.assets);
   const [loadingSample, setLoadingSample] = useState(false);
+  const [mattesOpen, setMattesOpen] = useState(false);
   const sample = async () => {
     setLoadingSample(true);
     try {
@@ -101,6 +115,31 @@ export function MediaPanel({ onImport }: { onImport: () => void }) {
           </Btn>
         }
       />
+      <div className="mb-2 flex shrink-0 flex-wrap items-center gap-1.5 px-3">
+        <Btn size="sm" onClick={() => getState().addAdjustmentClip()}>
+          <Layers size={12} /> Adjustment
+        </Btn>
+        <Btn size="sm" active={mattesOpen} onClick={() => setMattesOpen((v) => !v)}>
+          Color Matte
+        </Btn>
+        {mattesOpen && (
+          <div className="flex items-center gap-1 rounded-lg bg-ink px-2 py-1">
+            {MATTE_SWATCHES.map((col) => (
+              <button
+                key={col}
+                type="button"
+                aria-label={`Add ${col} matte`}
+                className="h-4 w-4 rounded-full border border-line-strong"
+                style={{ background: col }}
+                onClick={() => {
+                  setMattesOpen(false);
+                  void addColorMatte(col);
+                }}
+              />
+            ))}
+          </div>
+        )}
+      </div>
       <div className="scroll-thin min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pb-4">
         {assets.length === 0 ? (
           <div className="oc-rise space-y-2.5 pt-1">

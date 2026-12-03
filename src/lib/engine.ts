@@ -22,7 +22,7 @@ interface VideoSlot {
   mediaTime: number;
 }
 
-const MAX_VIDEOS = 4;
+const MAX_VIDEOS = 6;
 
 class Engine {
   canvas: HTMLCanvasElement | null = null;
@@ -39,7 +39,7 @@ class Engine {
   private audioCheckCtx = 0;
   private playGen = 0;
   private useAudioClock = true;
-  private nodes: AudioBufferSourceNode[] = [];
+  private nodes: AudioScheduledSourceNode[] = [];
   private master: GainNode | null = null;
   private lastProject: Project | null = null;
   private reschedulePending = false;
@@ -381,7 +381,8 @@ class Engine {
         slot.lastTimeAt = nowMs;
         this.dirty = true;
       }
-      if (playing && w.active && !atEnd) {
+      const manualSeek = !!(w.clip.reversed || (w.clip.speedRamp && w.clip.speedRamp !== 'none'));
+      if (playing && w.active && !atEnd && !manualSeek) {
         const signedErr = target - el.currentTime;
         const drift = Math.abs(signedErr);
         if (el.paused || el.ended) {
@@ -521,9 +522,27 @@ class Engine {
         segment: segmentFrame,
         pixelScale: this.pixelScale,
       });
-      this.comp.render(items, project.width, project.height, project.background, t);
+      this.comp.render(items, project.width, project.height, project.background, t, { mode: project.bgMode, color2: project.bgColor2, angle: project.bgAngle });
     }
   };
+
+  /** Capture current preview frame as a PNG blob (renders synchronously so WebGL drawing buffer is populated). */
+  captureSnapshot(): Promise<Blob | null> {
+    const canvas = this.canvas;
+    if (!this.comp || !canvas) return Promise.resolve(null);
+    const s = useStore.getState();
+    const project = s.project;
+    const t = s.time;
+    const layers = collectLayers(project, t);
+    const items = buildDrawItems(project, layers, {
+      video: (c) => this.trackingFrames.get(c.id) ?? this.videos.get(c.id)?.el ?? null,
+      stamp: (c) => (this.trackingFrames.has(c.id) ? t : (this.videos.get(c.id)?.el.currentTime ?? 0)),
+      segment: segmentFrame,
+      pixelScale: this.pixelScale,
+    });
+    this.comp.render(items, project.width, project.height, project.background, t, { mode: project.bgMode, color2: project.bgColor2, angle: project.bgAngle });
+    return new Promise((resolve) => canvas.toBlob((b) => resolve(b), 'image/png'));
+  }
 
   /** Bounding box (project px) of a clip at the current time, for on-canvas handles. */
   boxOf(clipId: string): { cx: number; cy: number; w: number; h: number; rotation: number; layer: Layer } | null {
@@ -541,7 +560,7 @@ class Engine {
     const layers = collectLayers(s.project, s.time);
     for (let i = layers.length - 1; i >= 0; i--) {
       const l = layers[i];
-      if (l.tail || l.track.locked) continue;
+      if (l.tail || l.track.locked || l.clip.type === 'adjustment') continue;
       const base = layerBaseSize(s.project, l, this.pixelScale);
       const cx = s.project.width / 2 + l.x * s.project.width;
       const cy = s.project.height / 2 + l.y * s.project.height;

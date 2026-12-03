@@ -359,47 +359,49 @@ export function TrackingOverlay({ k }: { k: number }) {
       {nodes}
       {lockDrag?.x && <line x1={midX} y1={0} x2={midX} y2={project.height * k} stroke={C.select} strokeOpacity={0.55} strokeWidth={1} />}
       {lockDrag?.y && <line x1={0} y1={midY} x2={project.width * k} y2={midY} stroke={C.select} strokeOpacity={0.55} strokeWidth={1} />}
-      <g
-        style={{ ...hot, cursor: tab === 'edit' ? 'default' : 'move', pointerEvents: tab === 'edit' ? 'none' : 'auto' }}
-        onPointerDown={(e) => {
-          if (tab === 'edit') return;
-          const [x0, y0] = toNorm(e);
-          const baseX = lockX;
-          const baseY = lockY;
-          let moved = false;
-          drag(
-            e,
-            (ev) => {
-              const [x1, y1] = toNorm(ev);
-              if (!moved) {
-                if (Math.hypot((x1 - x0) * project.width, (y1 - y0) * project.height) * k < 3) return;
-                moved = true;
-                if (clip.tracking?.segments.length) getState().beginGesture();
-              }
-              const nx = baseX + (x1 - x0);
-              const ny = baseY + (y1 - y0);
-              const snap = !ev.shiftKey;
-              placeLock(clip.id, nx, ny, { history: false, snap });
-              setLockDrag(snap ? { x: Math.abs(nx) < 0.012, y: Math.abs(ny) < 0.012 } : { x: false, y: false });
-            },
-            () => setLockDrag(null),
-          );
-        }}
-      >
-        <circle cx={lockPx} cy={lockPy} r={28} fill="transparent" />
-        {lockOn && <circle cx={lockPx} cy={lockPy} r={22} fill="none" stroke={C.select} strokeOpacity={0.35} strokeWidth={6} />}
-        <circle cx={lockPx} cy={lockPy} r={15} fill={lockOn ? C.select : C.ink} fillOpacity={lockOn ? 0.16 : 0.55} stroke={C.select} strokeWidth={1.75} strokeDasharray={lockOn ? undefined : '3 2.5'} />
-        <path d={`M${lockPx - 22} ${lockPy}H${lockPx - 11}M${lockPx + 11} ${lockPy}H${lockPx + 22}M${lockPx} ${lockPy - 22}V${lockPy - 11}M${lockPx} ${lockPy + 11}V${lockPy + 22}`} stroke={C.select} strokeWidth={1.5} strokeLinecap="round" />
-        <path d={`M${lockPx - 5} ${lockPy}H${lockPx + 5}M${lockPx} ${lockPy - 5}V${lockPy + 5}`} stroke={C.fg} strokeWidth={1.5} strokeLinecap="round" />
-        <rect x={lockPx - 3.2} y={lockPy - 3.2} width={6.4} height={6.4} transform={`rotate(45 ${lockPx} ${lockPy})`} fill={C.select} />
-        <g style={{ pointerEvents: 'none' }}>
-          <rect x={lockPx - 18} y={lockPy - 36} width={36} height={14} rx={7} fill={C.ink} fillOpacity={0.82} stroke={C.select} strokeOpacity={lockOn ? 1 : 0.45} />
-          <text x={lockPx} y={lockPy - 26} textAnchor="middle" fill={lockOn ? C.select : C.fg} fontSize={8.5} fontWeight={700} letterSpacing={0.8}>
-            {lockOn ? 'LOCKED' : 'LOCK'}
-          </text>
+      {lockOn && (
+        <g
+          style={{ ...hot, cursor: tab === 'edit' ? 'default' : 'move', pointerEvents: tab === 'edit' ? 'none' : 'auto' }}
+          onPointerDown={(e) => {
+            if (tab === 'edit') return;
+            const [x0, y0] = toNorm(e);
+            const baseX = lockX;
+            const baseY = lockY;
+            let moved = false;
+            drag(
+              e,
+              (ev) => {
+                const [x1, y1] = toNorm(ev);
+                if (!moved) {
+                  if (Math.hypot((x1 - x0) * project.width, (y1 - y0) * project.height) * k < 3) return;
+                  moved = true;
+                  if (clip.tracking?.segments.length) getState().beginGesture();
+                }
+                const nx = baseX + (x1 - x0);
+                const ny = baseY + (y1 - y0);
+                const snap = !ev.shiftKey;
+                placeLock(clip.id, nx, ny, { history: false, snap });
+                setLockDrag(snap ? { x: Math.abs(nx) < 0.012, y: Math.abs(ny) < 0.012 } : { x: false, y: false });
+              },
+              () => setLockDrag(null),
+            );
+          }}
+        >
+          <circle cx={lockPx} cy={lockPy} r={28} fill="transparent" />
+          <circle cx={lockPx} cy={lockPy} r={22} fill="none" stroke={C.select} strokeOpacity={0.35} strokeWidth={6} />
+          <circle cx={lockPx} cy={lockPy} r={15} fill={C.select} fillOpacity={0.16} stroke={C.select} strokeWidth={1.75} />
+          <path d={`M${lockPx - 22} ${lockPy}H${lockPx - 11}M${lockPx + 11} ${lockPy}H${lockPx + 22}M${lockPx} ${lockPy - 22}V${lockPy - 11}M${lockPx} ${lockPy + 11}V${lockPy + 22}`} stroke={C.select} strokeWidth={1.5} strokeLinecap="round" />
+          <path d={`M${lockPx - 5} ${lockPy}H${lockPx + 5}M${lockPx} ${lockPy - 5}V${lockPy + 5}`} stroke={C.fg} strokeWidth={1.5} strokeLinecap="round" />
+          <rect x={lockPx - 3.2} y={lockPy - 3.2} width={6.4} height={6.4} transform={`rotate(45 ${lockPx} ${lockPy})`} fill={C.select} />
+          <g style={{ pointerEvents: 'none' }}>
+            <rect x={lockPx - 18} y={lockPy - 36} width={36} height={14} rx={7} fill={C.ink} fillOpacity={0.82} stroke={C.select} strokeOpacity={1} />
+            <text x={lockPx} y={lockPy - 26} textAnchor="middle" fill={C.select} fontSize={8.5} fontWeight={700} letterSpacing={0.8}>
+              LOCKED
+            </text>
+          </g>
+          <title>Lock point — the tracker middle is held here. Drag to move it.</title>
         </g>
-        <title>{lockOn ? 'Lock point — the tracker middle is held here. Drag to move it.' : 'Lock point — drag to choose where the tracker middle will stay, then turn Lock on.'}</title>
-      </g>
+      )}
     </svg>
   );
 }

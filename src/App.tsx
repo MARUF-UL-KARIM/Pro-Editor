@@ -1,12 +1,14 @@
 import { AnimatePresence, motion } from 'framer-motion';
-import { Captions, ChevronDown, Code2, Crosshair, Film, Mic, Palette, SlidersHorizontal, Type, Upload, Zap } from 'lucide-react';
+import { Captions, ChevronDown, Code2, Crosshair, Film, Layers, Mic, Palette, SlidersHorizontal, Sparkles, Sticker, Type, Upload, Zap } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type ComponentType } from 'react';
 import { ExportDialog } from './components/ExportDialog';
 import { Inspector } from './components/Inspector';
 import { CaptionsPanel } from './components/panels/CaptionsPanel';
-import { LooksPanel, TransitionsPanel } from './components/panels/EffectsPanels';
+import { EffectsPanel, LooksPanel, TransitionsPanel } from './components/panels/EffectsPanels';
 import { MediaPanel } from './components/panels/MediaPanel';
+import { OverlayPanel } from './components/panels/OverlayPanel';
 import { ScriptPanel } from './components/panels/ScriptPanel';
+import { StickersPanel } from './components/panels/StickersPanel';
 import { TextPanel } from './components/panels/TextPanel';
 import { VoicePanel } from './components/panels/VoicePanel';
 import { TrackingPanel } from './components/panels/TrackingPanel';
@@ -23,10 +25,13 @@ import type { PanelId } from './types';
 
 const TABS: { id: Exclude<PanelId, null | 'inspector'>; label: string; icon: ComponentType<{ size?: number; strokeWidth?: number }> }[] = [
   { id: 'media', label: 'Media', icon: Film },
+  { id: 'overlay', label: 'Overlay', icon: Layers },
   { id: 'text', label: 'Text', icon: Type },
+  { id: 'stickers', label: 'Stickers', icon: Sticker },
   { id: 'captions', label: 'Captions', icon: Captions },
   { id: 'voice', label: 'Voice', icon: Mic },
   { id: 'looks', label: 'Looks', icon: Palette },
+  { id: 'effects', label: 'Effects', icon: Sparkles },
   { id: 'transitions', label: 'Transitions', icon: Zap },
   { id: 'script', label: 'Script', icon: Code2 },
   { id: 'tracking', label: 'Track', icon: Crosshair },
@@ -44,18 +49,36 @@ function useCompact() {
   return c;
 }
 
-function PanelBody({ id, onImport }: { id: PanelId; onImport: () => void }) {
+function PanelBody({
+  id,
+  onImport,
+  onImportOverlay,
+  onOpenPanel,
+  onDone,
+}: {
+  id: PanelId;
+  onImport: () => void;
+  onImportOverlay: () => void;
+  onOpenPanel: (p: Exclude<PanelId, null>) => void;
+  onDone?: () => void;
+}) {
   switch (id) {
     case 'media':
       return <MediaPanel onImport={onImport} />;
+    case 'overlay':
+      return <OverlayPanel onImportOverlay={onImportOverlay} onOpenPanel={onOpenPanel} onDone={onDone} />;
     case 'text':
       return <TextPanel />;
+    case 'stickers':
+      return <StickersPanel />;
     case 'captions':
       return <CaptionsPanel />;
     case 'voice':
       return <VoicePanel />;
     case 'looks':
       return <LooksPanel />;
+    case 'effects':
+      return <EffectsPanel />;
     case 'transitions':
       return <TransitionsPanel />;
     case 'script':
@@ -108,13 +131,58 @@ export default function App() {
   const [dragging, setDragging] = useState(false);
   const [tlH, setTlH] = useState(() => Math.round(Math.min(360, Math.max(240, window.innerHeight * 0.36))));
   const fileInput = useRef<HTMLInputElement>(null);
+  const importTarget = useRef<{ mode: 'media' | 'overlay' | 'video' | 'audio'; trackId?: string } | null>(null);
   const dragDepth = useRef(0);
-  const onImport = useCallback(() => fileInput.current?.click(), []);
+  const openImport = useCallback((target?: { mode: 'media' | 'overlay' | 'video' | 'audio'; trackId?: string }) => {
+    importTarget.current = target ?? null;
+    const inp = fileInput.current;
+    if (!inp) return;
+    inp.accept =
+      target?.mode === 'overlay' || target?.mode === 'video'
+        ? 'video/*,image/*,.mkv,.mov'
+        : target?.mode === 'audio'
+          ? 'audio/*,video/*,.mp3,.wav,.m4a,.flac,.aac,.ogg,.mkv,.mov'
+          : 'video/*,audio/*,image/*,.mkv,.mov,.m4a,.flac';
+    inp.click();
+  }, []);
+  const onImport = useCallback(() => openImport(), [openImport]);
+  const onImportOverlay = useCallback((trackId?: string) => openImport({ mode: 'overlay', trackId }), [openImport]);
 
   const takeFiles = useCallback(async (files: FileList | File[]) => {
+    const target = importTarget.current;
+    importTarget.current = null;
+    if (target) {
+      const added = await importFiles([...files], false);
+      let cursor = getState().time;
+      let count = 0;
+      for (const a of added) {
+        if (target.mode === 'overlay') {
+          if (a.kind === 'audio') {
+            getState().addClipFromAsset(a.id, { at: cursor });
+          } else {
+            getState().addClipFromAsset(a.id, { overlay: true, trackId: target.trackId, at: cursor });
+            cursor += a.kind === 'image' ? 4 : a.duration;
+          }
+          count++;
+        } else if (target.mode === 'video') {
+          getState().addClipFromAsset(a.id, { trackId: target.trackId });
+          count++;
+        } else if (target.mode === 'audio') {
+          if (a.kind === 'image') continue;
+          getState().addClipFromAsset(a.id, { trackId: target.trackId, at: cursor, patch: a.kind === 'video' ? { type: 'audio' } : undefined });
+          cursor += a.duration;
+          count++;
+        }
+      }
+      if (count) {
+        setSheet(null);
+        getState().toast(target.mode === 'overlay' ? `Added ${count} overlay${count > 1 ? 's' : ''} at playhead` : `Added ${count} clip${count > 1 ? 's' : ''}`, 'ok');
+      }
+      return;
+    }
     const empty = getState().project.clips.length === 0;
     const added = await importFiles([...files], empty);
-    if (added.length && !empty) getState().toast(`Imported ${added.length} file${added.length > 1 ? 's' : ''} — tap one in Media to add it`, 'ok');
+    if (added.length && !empty) getState().toast(`Imported ${added.length} file${added.length > 1 ? 's' : ''} — tap one in Media or Overlay to add it`, 'ok');
   }, []);
 
   useEffect(() => {
@@ -218,7 +286,7 @@ export default function App() {
             <Transport compact />
           </div>
           <div className="min-h-0 flex-1 border-t border-line">
-            <Timeline compact onImport={onImport} />
+            <Timeline compact onImport={onImport} onQuickImport={openImport} />
           </div>
           <nav className="scroll-thin flex shrink-0 items-stretch gap-0.5 overflow-x-auto border-t border-line bg-panel px-1 pb-[env(safe-area-inset-bottom)]" aria-label="Tools">
             <button type="button" onClick={() => setSheet('inspector')} className={cx('relative flex min-w-[58px] flex-1 flex-col items-center gap-0.5 py-2 text-[10px]', hasSelection ? 'text-accent' : 'text-faint')}>
@@ -247,7 +315,7 @@ export default function App() {
                   <ChevronDown size={18} />
                 </button>
                 <div className="min-h-0 flex-1">
-                  <PanelBody id={sheet} onImport={onImport} />
+                  <PanelBody id={sheet} onImport={onImport} onImportOverlay={() => onImportOverlay()} onOpenPanel={(p) => setSheet(p)} onDone={() => setSheet(null)} />
                 </div>
               </motion.div>
             )}
@@ -271,7 +339,7 @@ export default function App() {
               ))}
             </nav>
             <aside className="w-[292px] shrink-0 border-r border-line bg-panel xl:w-[320px]">
-              <PanelBody id={desktopPanel} onImport={onImport} />
+              <PanelBody id={desktopPanel} onImport={onImport} onImportOverlay={() => onImportOverlay()} onOpenPanel={(p) => getState().setPanel(p)} />
             </aside>
             <main className="flex min-w-0 flex-1 flex-col">
               <Preview />
@@ -283,7 +351,7 @@ export default function App() {
           </div>
           <div className="relative shrink-0 border-t border-line" style={{ height: tlH }}>
             <div onPointerDown={startResize} className="absolute inset-x-0 -top-1 z-30 h-2 cursor-row-resize hover:bg-accent/40" style={{ touchAction: 'none' }} aria-hidden />
-            <Timeline compact={false} onImport={onImport} />
+            <Timeline compact={false} onImport={onImport} onQuickImport={openImport} />
           </div>
         </>
       )}

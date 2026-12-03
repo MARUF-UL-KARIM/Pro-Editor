@@ -1,7 +1,7 @@
-import { Check } from 'lucide-react';
+import { Check, Layers, Sparkles } from 'lucide-react';
 import { useState } from 'react';
-import { applyLook, applyTransition, visualTargets } from '../../lib/actions';
-import { LOOKS, TRANSITIONS } from '../../lib/defaults';
+import { applyEffectToTargets, applyLook, applyTransition, visualOrAdjTargets, visualTargets } from '../../lib/actions';
+import { LOOKS, TRANSITIONS, VIDEO_EFFECTS } from '../../lib/defaults';
 import { getState, useStore } from '../../lib/store';
 import type { Filters } from '../../types';
 import { Btn, cx, PanelHeader, Slider } from '../ui';
@@ -23,13 +23,13 @@ export function LooksPanel() {
   const selection = useStore((s) => s.selection);
   const time = useStore((s) => s.time);
   void time;
-  const targets = visualTargets();
+  const targets = visualOrAdjTargets();
   const target = project.clips.find((c) => c.id === targets[0]);
   const asset = project.assets.find((a) => a.id === target?.assetId);
   const visuals = project.clips.filter((c) => c.type === 'video' || c.type === 'image');
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <PanelHeader title="Looks" sub={target ? `Applies to ${selection.length > 1 ? `${targets.length} selected clips` : `“${target.name}”`}. Fine-tune under Adjust.` : 'Select a video or image clip, or park the playhead on one.'} />
+      <PanelHeader title="Looks" sub={target ? `Applies to ${selection.length > 1 ? `${targets.length} selected clips` : `“${target.name}”`}. Fine-tune under Adjust.` : 'Select a video, image or adjustment clip, or park the playhead on one.'} />
       <div className="scroll-thin min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pb-4">
         <div className="grid grid-cols-3 gap-2">
           {LOOKS.map((l) => {
@@ -62,7 +62,7 @@ export function LooksPanel() {
             className="mt-3 w-full"
             onClick={() => {
               getState().updateClips(
-                visuals.map((c) => c.id),
+                visualTargets().length ? visuals.map((c) => c.id) : [],
                 () => ({ filters: { ...target.filters }, look: target.look }),
               );
               getState().toast(`Look copied to ${visuals.length} clips`, 'ok');
@@ -76,11 +76,86 @@ export function LooksPanel() {
   );
 }
 
+export function EffectsPanel() {
+  const project = useStore((s) => s.project);
+  const selection = useStore((s) => s.selection);
+  const time = useStore((s) => s.time);
+  void time;
+  const targets = visualOrAdjTargets();
+  const target = project.clips.find((c) => c.id === targets[0]);
+  const cur = target?.effect ?? { type: 'none', intensity: 60, speed: 50 };
+  return (
+    <div className="flex h-full min-h-0 flex-col">
+      <PanelHeader
+        title="Effects"
+        sub={target ? `Applying to ${selection.length > 1 ? `${targets.length} selected clips` : `“${target.name}”`}.` : 'Select a clip or park playhead over one — or add an Adjustment Layer.'}
+        right={
+          <Btn
+            size="sm"
+            onClick={() => {
+              const id = getState().addAdjustmentClip();
+              if (id) getState().toast('Adjustment layer added', 'ok');
+            }}
+          >
+            <Layers size={12} /> + Adj
+          </Btn>
+        }
+      />
+      <div className="scroll-thin min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pb-4">
+        {target && cur.type !== 'none' && (
+          <div className="mb-3 space-y-2 rounded-xl bg-raised p-2.5 shadow-[inset_0_0_0_1px_var(--color-line)]">
+            <Slider
+              label="Intensity"
+              value={cur.intensity}
+              min={5}
+              max={100}
+              def={60}
+              format={(v) => `${Math.round(v)}%`}
+              onChange={(v) => getState().updateClips(targets, () => ({ effect: { ...cur, intensity: v } }), { coalesce: 'efxi' })}
+            />
+            <Slider
+              label="Speed"
+              value={cur.speed}
+              min={5}
+              max={100}
+              def={50}
+              format={(v) => `${Math.round(v)}%`}
+              onChange={(v) => getState().updateClips(targets, () => ({ effect: { ...cur, speed: v } }), { coalesce: 'efxs' })}
+            />
+          </div>
+        )}
+        <div className="grid grid-cols-3 gap-2">
+          {VIDEO_EFFECTS.map((ef) => {
+            const on = !!target && cur.type === ef.id;
+            return (
+              <button
+                key={ef.id}
+                type="button"
+                disabled={!target}
+                onClick={() => applyEffectToTargets(ef.id, cur.intensity || 60, cur.speed || 50, targets)}
+                className={cx(
+                  'group flex aspect-[4/3] flex-col items-center justify-center gap-1 rounded-xl bg-raised transition-shadow disabled:opacity-40',
+                  on ? 'shadow-[0_0_0_2px_var(--color-accent)]' : 'shadow-[inset_0_0_0_1px_var(--color-line)] hover:shadow-[inset_0_0_0_1px_var(--color-line-strong)]',
+                )}
+              >
+                <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-ink text-[15px] text-accent">
+                  {ef.id === 'none' ? ef.glyph : <Sparkles size={13} className={on ? 'text-accent' : 'text-fg/80'} />}
+                </span>
+                <span className="px-1 text-center text-[10.5px] leading-tight text-muted group-hover:text-fg">{ef.name}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function TransitionsPanel() {
   const project = useStore((s) => s.project);
   const selection = useStore((s) => s.selection);
   const [duration, setDuration] = useState(0.5);
-  const sel = project.clips.find((c) => selection.length === 1 && c.id === selection[0] && c.type !== 'audio' && c.type !== 'text');
+  const sel = project.clips.find((c) => selection.length === 1 && c.id === selection[0] && c.type !== 'audio' && c.type !== 'text' && c.type !== 'adjustment');
   const current = sel?.transitionIn?.type ?? null;
   const count = project.clips.filter((c) => c.transitionIn).length;
   return (

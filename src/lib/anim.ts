@@ -1,7 +1,8 @@
-import type { Clip, ClipAnim, Project, Track, Transition } from '../types';
+import type { Clip, ClipAnim, LoopAnim, Project, Track, Transition } from '../types';
+import { integrateSpeedRamp } from './defaults';
 import { clipEnd, clipValue } from './store';
 import { applyTracking } from './tracking/resolve';
-import { backOut, clamp, EASE } from './util';
+import { backOut, bounceOut, clamp, EASE } from './util';
 
 export interface Layer {
   clip: Clip;
@@ -28,30 +29,78 @@ export const wordCount = (text: string) => (text.trim() ? text.trim().split(/\s+
 
 function applyAnim(l: Layer, anim: ClipAnim, p: number, isText: boolean) {
   if (anim === 'none' || p >= 1) return;
-  const e = EASE.easeOut(p);
+  const clamped = clamp(p, 0, 1);
+  const e = EASE.easeOut(clamped);
   switch (anim) {
     case 'fade':
-      l.opacity *= p;
+      l.opacity *= clamped;
       break;
     case 'pop':
-      l.scale *= 0.55 + 0.45 * backOut(p);
-      l.opacity *= Math.min(1, p * 3);
+      l.scale *= 0.55 + 0.45 * backOut(clamped);
+      l.opacity *= Math.min(1, clamped * 3);
+      break;
+    case 'bounce':
+      l.scale *= 0.4 + 0.6 * bounceOut(clamped);
+      l.opacity *= Math.min(1, clamped * 3);
       break;
     case 'slideUp':
-      l.y += (1 - e) * 0.07;
-      l.opacity *= Math.min(1, p * 1.6);
+      l.y += (1 - e) * 0.08;
+      l.opacity *= Math.min(1, clamped * 1.6);
       break;
     case 'slideDown':
-      l.y -= (1 - e) * 0.07;
-      l.opacity *= Math.min(1, p * 1.6);
+      l.y -= (1 - e) * 0.08;
+      l.opacity *= Math.min(1, clamped * 1.6);
+      break;
+    case 'slideLeft':
+      l.x += (1 - e) * 0.14;
+      l.opacity *= Math.min(1, clamped * 1.6);
+      break;
+    case 'slideRight':
+      l.x -= (1 - e) * 0.14;
+      l.opacity *= Math.min(1, clamped * 1.6);
       break;
     case 'zoom':
       l.scale *= 1.5 - 0.5 * e;
-      l.opacity *= Math.min(1, p * 2);
+      l.opacity *= Math.min(1, clamped * 2);
+      break;
+    case 'spin':
+      l.rotation += (1 - e) * -180;
+      l.scale *= 0.4 + 0.6 * e;
+      l.opacity *= Math.min(1, clamped * 2);
+      break;
+    case 'blur':
+      l.blurAdd += (1 - e) * 45;
+      l.opacity *= clamped;
       break;
     case 'typewriter':
-      if (isText) l.reveal = Math.min(l.reveal, p);
-      else l.opacity *= p;
+      if (isText) l.reveal = Math.min(l.reveal, clamped);
+      else l.opacity *= clamped;
+      break;
+  }
+}
+
+function applyLoopAnim(l: Layer, loop: LoopAnim | undefined, localT: number) {
+  if (!loop || loop === 'none') return;
+  const w = localT * Math.PI * 2;
+  switch (loop) {
+    case 'pulse':
+      l.scale *= 1 + 0.06 * Math.sin(w * 1.6);
+      break;
+    case 'float':
+      l.y += 0.018 * Math.sin(w * 0.8);
+      break;
+    case 'swing':
+      l.rotation += 6 * Math.sin(w * 1.1);
+      break;
+    case 'spin':
+      l.rotation += (localT * 90) % 360;
+      break;
+    case 'shake':
+      l.x += 0.008 * Math.sin(w * 6.5);
+      l.y += 0.006 * Math.cos(w * 8.1);
+      break;
+    case 'blink':
+      l.opacity *= 0.45 + 0.55 * (0.5 + 0.5 * Math.sin(w * 2.2));
       break;
   }
 }
@@ -130,6 +179,14 @@ function applyTransition(l: Layer, tr: Transition, pRaw: number, role: 'in' | 'o
   }
 }
 
+export function clipSourceTime(clip: Clip, localT: number): number {
+  const span = clip.duration * clip.speed;
+  const u = clip.duration > 0 ? clamp(localT / clip.duration, 0, 1) : 0;
+  const prog = integrateSpeedRamp(clip.speedRamp, u);
+  const off = clip.reversed ? (1 - prog) * span : prog * span;
+  return clip.inPoint + off;
+}
+
 function makeLayer(clip: Clip, track: Track, t: number, tail: boolean): Layer {
   const localT = t - clip.start;
   const kt = clamp(localT, 0, clip.duration);
@@ -137,7 +194,7 @@ function makeLayer(clip: Clip, track: Track, t: number, tail: boolean): Layer {
     clip,
     track,
     localT,
-    srcTime: clip.inPoint + localT * clip.speed,
+    srcTime: clipSourceTime(clip, localT),
     x: clipValue(clip, 'x', kt),
     y: clipValue(clip, 'y', kt),
     scale: clipValue(clip, 'scale', kt),
@@ -160,6 +217,7 @@ function makeLayer(clip: Clip, track: Track, t: number, tail: boolean): Layer {
       }
       if (clip.animOut !== 'none') applyAnim(l, clip.animOut === 'typewriter' ? 'fade' : clip.animOut, (clip.duration - localT) / d, isText);
     }
+    applyLoopAnim(l, clip.animLoop, Math.max(0, localT));
     if (clip.type === 'text' && clip.style.highlight !== 'none') {
       const n = wordCount(clip.text);
       if (clip.words && clip.words.length === n) {
@@ -178,20 +236,22 @@ export function transitionDuration(clip: Clip, prev?: Clip): number {
 /** Returns the clip immediately before `clip` on the same track (touching), if any. */
 export function previousAdjacent(project: Project, clip: Clip): Clip | undefined {
   const tol = 1.5 / project.fps;
-  return project.clips.find((c) => c.trackId === clip.trackId && c.id !== clip.id && c.type !== 'audio' && Math.abs(clipEnd(c) - clip.start) < tol);
+  return project.clips.find((c) => c.trackId === clip.trackId && c.id !== clip.id && c.type !== 'audio' && c.type !== 'adjustment' && Math.abs(clipEnd(c) - clip.start) < tol);
 }
 
 /** Everything visible at time t, bottom layer first. */
 export function collectLayers(project: Project, t: number, videoSrcTime?: (clipId: string) => number | undefined): Layer[] {
   const out: Layer[] = [];
+  const soloKinds = new Set(project.tracks.filter((tr) => tr.kind !== 'audio' && !tr.hidden && tr.solo).map((tr) => tr.kind));
   for (let ti = project.tracks.length - 1; ti >= 0; ti--) {
     const track = project.tracks[ti];
     if (track.kind === 'audio' || track.hidden) continue;
+    if (soloKinds.has(track.kind) && !track.solo) continue;
     const clips = project.clips.filter((c) => c.trackId === track.id && t >= c.start - 1e-6 && t < clipEnd(c) + 2.5).sort((a, b) => a.start - b.start);
     const active = clips.filter((c) => t < clipEnd(c) - 1e-6);
     for (const clip of active) {
       const layer = makeLayer(clip, track, t, false);
-      if (clip.transitionIn) {
+      if (clip.transitionIn && clip.type !== 'adjustment') {
         const prev = previousAdjacent(project, clip);
         const d = transitionDuration(clip, prev);
         const p = (t - clip.start) / d;

@@ -82,6 +82,17 @@ async function bunnyProvider(clip: Clip, startSrc: number): Promise<FrameProvide
   if (!track || !(await track.canDecode())) throw new Error('cannot decode with WebCodecs');
   const first = await track.getFirstTimestamp();
   const sink = new CanvasSink(track, { poolSize: 3 });
+  if (clip.reversed) {
+    return {
+      async get(srcTime) {
+        const res = await sink.getCanvas(Math.max(first, srcTime + first));
+        return res?.canvas ?? null;
+      },
+      dispose() {
+        /* nothing to cancel */
+      },
+    };
+  }
   const it = sink.canvases(Math.max(first, first + startSrc - 0.001));
   let cur: WrappedCanvas | null = null;
   let next: WrappedCanvas | null = null;
@@ -159,7 +170,7 @@ export async function exportVideo(project: Project, opts: ExportOptions): Promis
   // ── pick container + codecs this device can actually encode
   let format: Mp4OutputFormat | WebMOutputFormat = opts.format === 'mp4' ? new Mp4OutputFormat({ fastStart: 'in-memory' }) : new WebMOutputFormat();
   const pref = (f: Mp4OutputFormat | WebMOutputFormat): VideoCodec[] => {
-    const order: VideoCodec[] = f instanceof Mp4OutputFormat ? ['avc', 'hevc', 'vp9', 'av1'] : ['vp9', 'av1', 'vp8'];
+    const order: VideoCodec[] = f instanceof Mp4OutputFormat ? ['avc', 'hevc'] : ['vp9', 'av1', 'vp8'];
     const ok = f.getSupportedVideoCodecs();
     return order.filter((c) => ok.includes(c));
   };
@@ -173,7 +184,7 @@ export async function exportVideo(project: Project, opts: ExportOptions): Promis
 
   report('Preparing audio', 0);
   // ── audio: render the whole mix offline through the same graph the preview uses
-  const audible = project.clips.some((c) => (c.type === 'video' || c.type === 'audio') && !c.muted && c.volume > 0 && c.assetId && runtime.get(c.assetId)?.audio);
+  const audible = project.clips.some((c) => (c.type === 'video' || c.type === 'audio') && !c.muted && (c.volume > 0 || (c.keyframes.volume?.some((k) => k.v > 0) ?? false)) && c.assetId && runtime.get(c.assetId)?.audio);
   let mix: AudioBuffer | null = null;
   let acodec: Awaited<ReturnType<typeof getFirstEncodableAudioCodec>> = null;
   if (audible) {
@@ -266,7 +277,7 @@ export async function exportVideo(project: Project, opts: ExportOptions): Promis
         segment: segmentFrame,
         pixelScale: width / project.width,
       });
-      comp.render(items, project.width, project.height, project.background, t);
+      comp.render(items, project.width, project.height, project.background, t, { mode: project.bgMode, color2: project.bgColor2, angle: project.bgAngle });
       await videoSource.add(t, 1 / fps);
       if (f % 30 === 0) {
         for (const [id, p] of providers) {

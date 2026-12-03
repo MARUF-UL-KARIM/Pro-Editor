@@ -1,4 +1,4 @@
-import type { BlendMode, Chroma, Filters } from '../types';
+import type { BlendMode, Chroma, ClipBorder, ClipShadow, CropRect, Filters, ShapeMask, VideoEffect, VideoEffectType } from '../types';
 import { quadToQuad } from './tracking/math';
 import { hexToRgb } from './util';
 
@@ -9,6 +9,12 @@ export interface MaskData {
   w: number;
   h: number;
   version: number;
+}
+
+export interface BgOptions {
+  mode?: 'solid' | 'gradient' | 'blur';
+  color2?: string;
+  angle?: number;
 }
 
 export interface DrawItem {
@@ -25,29 +31,70 @@ export interface DrawItem {
   rotation: number;
   opacity: number;
   flipH: boolean;
+  flipV?: boolean;
+  crop?: CropRect;
   filters: Filters;
   blurAdd: number;
   chroma: Chroma;
   mask: MaskData | null;
+  shapeMask?: ShapeMask;
+  effect?: VideoEffect;
+  border?: ClipBorder;
+  shadow?: ClipShadow;
   wipe: [number, number, number] | null;
   fade: [number, number, number, number];
   radius: number;
   blend: BlendMode;
   /** corner pin: draw the layer into this quad (TL, TR, BR, BL in project px) instead of its own box */
   quad?: number[];
+  isAdjustment?: boolean;
 }
+
+const EFFECT_IDX: Record<VideoEffectType, number> = {
+  none: 0,
+  glitch: 1,
+  vhs: 2,
+  pixelate: 3,
+  mirror2: 4,
+  mirror4: 5,
+  kaleido: 6,
+  edgeGlow: 7,
+  shake: 8,
+  flash: 9,
+  zoomPulse: 10,
+  halftone: 11,
+  fisheye: 12,
+};
+
+const ADV_BLEND_IDX: Partial<Record<BlendMode, number>> = {
+  overlay: 1,
+  darken: 2,
+  lighten: 3,
+  softLight: 4,
+  difference: 5,
+  exclusion: 6,
+};
+
+const SHAPE_IDX: Record<ShapeMask['shape'], number> = {
+  none: 0,
+  circle: 1,
+  rect: 2,
+  linear: 3,
+  mirror: 4,
+};
 
 const VERT = `#version 300 es
 in vec2 aPos;
 uniform mat3 uMat;
-uniform float uFlip;
+uniform vec2 uFlip;
+uniform vec4 uCrop;
 out vec2 vUv;
 out vec2 vPos;
 void main() {
   vPos = aPos;
-  vUv = vec2(mix(aPos.x, 1.0 - aPos.x, uFlip), aPos.y);
+  vec2 baseUv = vec2(mix(aPos.x, 1.0 - aPos.x, uFlip.x), mix(aPos.y, 1.0 - aPos.y, uFlip.y));
+  vUv = vec2(uCrop.x + baseUv.x * uCrop.z, uCrop.y + baseUv.y * uCrop.w);
   vec3 p = uMat * vec3(aPos, 1.0);
-  // p.z is 1 for ordinary layers; a corner-pinned layer carries a homography and gets perspective-correct sampling for free
   gl_Position = vec4(p.xy, 0.0, p.z);
 }`;
 
@@ -58,65 +105,214 @@ in vec2 vPos;
 out vec4 outColor;
 uniform sampler2D uTex;
 uniform sampler2D uMask;
+uniform sampler2D uBg;
 uniform vec2 uTexel;
 uniform vec2 uSize;
+uniform vec2 uCanvas;
 uniform vec2 uBlur;
 uniform float uOpacity, uSharpen, uBrightness, uContrast, uSaturation, uTemp, uTint, uHue, uFadeLook, uVignette, uGrain, uSplit, uRadius, uTime;
+uniform vec4 uGrade; // exposure, highlights, shadows, vibrance
 uniform int uUseMask;
+uniform int uSpecial; // 0 normal, 1 adjustment, 2 gradient bg, 3 drop shadow
+uniform int uBlendMode; // 0 HW, 1 overlay, 2 darken, 3 lighten, 4 softLight, 5 diff, 6 excl
 uniform vec4 uChroma;
 uniform vec2 uChromaP;
 uniform vec4 uWipe;
 uniform vec4 uFade;
+uniform vec3 uEffect; // type, intensity, speed
+uniform vec4 uMaskGeo; // x, y, w, h
+uniform vec4 uMaskOpt; // shape, rot, feather, radius
+uniform float uMaskInv;
+uniform vec4 uBorder; // r, g, b, widthPx
+uniform vec4 uGradA; // rgb, angle
+uniform vec4 uGradB; // rgb, 1
+uniform vec4 uShadow; // rgb, blurPx
+uniform vec4 uShadowSize; // innerW, innerH, innerRadius, opacity
 
 float hash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
 vec2 cbcr(vec3 c) { return vec2(-0.168736 * c.r - 0.331264 * c.g + 0.5 * c.b, 0.5 * c.r - 0.418688 * c.g - 0.081312 * c.b); }
 
-vec4 fetch(vec2 uv) {
+vec2 effectUv(vec2 uv) {
+  int et = int(uEffect.x + 0.5);
+  float ei = uEffect.y;
+  float spd = max(0.15, uEffect.z * 2.0);
+  if (et == 0 || ei <= 0.001) return uv;
+  if (et == 1) {
+    float row = floor(uv.y * 28.0);
+    float tBucket = floor(uTime * 18.0 * spd);
+    float n = hash(vec2(row, tBucket));
+    float tear = step(0.84 - ei * 0.28, n) * (hash(vec2(row + 7.0, tBucket)) - 0.5) * 0.16 * ei;
+    return clamp(vec2(uv.x + tear, uv.y), 0.0, 1.0);
+  }
+  if (et == 2) {
+    float wave = sin(uv.y * 55.0 + uTime * 9.0 * spd) * 0.004 * ei;
+    float bar = smoothstep(0.06, 0.0, abs(fract(uv.y - uTime * 0.25 * spd) - 0.5)) * 0.015 * ei;
+    return clamp(vec2(uv.x + wave + bar, uv.y), 0.0, 1.0);
+  }
+  if (et == 3) {
+    float cells = mix(140.0, 12.0, ei);
+    vec2 grid = vec2(cells, cells * (uSize.y / max(1.0, uSize.x)));
+    return (floor(uv * grid) + 0.5) / grid;
+  }
+  if (et == 4) {
+    vec2 m = vec2(uv.x < 0.5 ? uv.x : 1.0 - uv.x, uv.y);
+    return mix(uv, m, clamp(ei * 1.4, 0.0, 1.0));
+  }
+  if (et == 5) {
+    vec2 m = vec2(uv.x < 0.5 ? uv.x : 1.0 - uv.x, uv.y < 0.5 ? uv.y : 1.0 - uv.y);
+    return mix(uv, m, clamp(ei * 1.4, 0.0, 1.0));
+  }
+  if (et == 6) {
+    vec2 d = uv - 0.5;
+    float r = length(d);
+    float a = atan(d.y, d.x) + uTime * 0.5 * spd;
+    float seg = 6.2831853 / 8.0;
+    a = abs(mod(a, seg) - seg * 0.5);
+    vec2 ku = vec2(cos(a), sin(a)) * r + 0.5;
+    return clamp(mix(uv, ku, ei), 0.0, 1.0);
+  }
+  if (et == 8) {
+    float jx = sin(uTime * 29.0 * spd) * cos(uTime * 13.0 * spd) * 0.025 * ei;
+    float jy = cos(uTime * 23.0 * spd) * sin(uTime * 17.0 * spd) * 0.025 * ei;
+    vec2 zu = (uv - 0.5) * (1.0 - 0.08 * ei) + 0.5 + vec2(jx, jy);
+    return clamp(zu, 0.0, 1.0);
+  }
+  if (et == 10) {
+    float z = 1.0 - (0.5 + 0.5 * sin(uTime * 8.5 * spd)) * 0.22 * ei;
+    return clamp((uv - 0.5) * z + 0.5, 0.0, 1.0);
+  }
+  if (et == 12) {
+    vec2 d = uv - 0.5;
+    float r = length(d);
+    float pwr = 1.0 + ei * 1.6;
+    float nr = pow(min(1.0, r * 1.414), pwr) / 1.414;
+    vec2 fu = r > 0.0001 ? 0.5 + d * (nr / r) : uv;
+    return clamp(fu, 0.0, 1.0);
+  }
+  return uv;
+}
+
+vec4 sampleSrc(vec2 uv) {
+  if (uSpecial == 1) return texture(uBg, uv);
+  return texture(uTex, uv);
+}
+
+vec4 fetch(vec2 rawUv) {
+  vec2 uv = effectUv(rawUv);
+  int et = int(uEffect.x + 0.5);
+  float ei = uEffect.y;
+  float spd = max(0.15, uEffect.z * 2.0);
   if (uBlur.x > 0.00001) {
     vec4 acc = vec4(0.0);
     float jitter = hash(uv * 911.0) * 6.2831;
-    for (int i = 0; i < 32; i++) {
+    for (int i = 0; i < 24; i++) {
       float fi = float(i);
-      float r = sqrt((fi + 0.5) / 32.0);
+      float r = sqrt((fi + 0.5) / 24.0);
       float a = fi * 2.39996323 + jitter;
-      acc += texture(uTex, uv + vec2(cos(a), sin(a)) * r * uBlur);
+      acc += sampleSrc(clamp(uv + vec2(cos(a), sin(a)) * r * uBlur, 0.0, 1.0));
     }
-    return acc / 32.0;
+    return acc / 24.0;
   }
-  vec4 c = texture(uTex, uv);
-  if (uSplit > 0.0001) {
-    vec2 d = vec2(uSplit, 0.0);
-    c.r = texture(uTex, uv + d).r;
-    c.b = texture(uTex, uv - d).b;
+  vec4 c = sampleSrc(uv);
+  float split = uSplit + (et == 1 ? 0.015 * ei * (0.5 + 0.5 * sin(uTime * 31.0 * spd)) : (et == 2 ? 0.006 * ei : 0.0));
+  if (split > 0.0001) {
+    vec2 d = vec2(split, 0.0);
+    c.r = sampleSrc(clamp(uv + d, 0.0, 1.0)).r;
+    c.b = sampleSrc(clamp(uv - d, 0.0, 1.0)).b;
   }
   if (uSharpen > 0.001) {
-    vec3 n = texture(uTex, uv + vec2(uTexel.x, 0.0)).rgb + texture(uTex, uv - vec2(uTexel.x, 0.0)).rgb
-           + texture(uTex, uv + vec2(0.0, uTexel.y)).rgb + texture(uTex, uv - vec2(0.0, uTexel.y)).rgb;
+    vec2 tx = uSpecial == 1 ? 1.0 / max(vec2(1.0), uCanvas) : uTexel;
+    vec3 n = sampleSrc(uv + vec2(tx.x, 0.0)).rgb + sampleSrc(uv - vec2(tx.x, 0.0)).rgb
+           + sampleSrc(uv + vec2(0.0, tx.y)).rgb + sampleSrc(uv - vec2(0.0, tx.y)).rgb;
     c.rgb += (c.rgb - n * 0.25) * uSharpen;
+  }
+  if (et == 7 && ei > 0.001) {
+    vec2 tx = (uSpecial == 1 ? 1.0 / max(vec2(1.0), uCanvas) : uTexel) * 1.5;
+    float cL = dot(sampleSrc(uv - vec2(tx.x, 0.0)).rgb, vec3(0.3, 0.59, 0.11));
+    float cR = dot(sampleSrc(uv + vec2(tx.x, 0.0)).rgb, vec3(0.3, 0.59, 0.11));
+    float cU = dot(sampleSrc(uv - vec2(0.0, tx.y)).rgb, vec3(0.3, 0.59, 0.11));
+    float cD = dot(sampleSrc(uv + vec2(0.0, tx.y)).rgb, vec3(0.3, 0.59, 0.11));
+    float edge = clamp(abs(cR - cL) + abs(cD - cU), 0.0, 1.0) * (2.0 + ei * 3.0);
+    vec3 neon = 0.5 + 0.5 * cos(uTime * 2.5 * spd + uv.xyx * 5.0 + vec3(0.0, 2.1, 4.2));
+    c.rgb = mix(c.rgb * 0.25, neon * edge, clamp(ei, 0.0, 1.0));
+  } else if (et == 2 && ei > 0.001) {
+    float scan = 0.92 + 0.08 * sin(uv.y * 420.0);
+    c.rgb *= scan;
+  } else if (et == 9 && ei > 0.001) {
+    float fl = pow(0.5 + 0.5 * sin(uTime * 14.0 * spd), 5.0) * ei * 0.85;
+    c.rgb += vec3(fl);
+  } else if (et == 11 && ei > 0.001) {
+    float freq = mix(110.0, 36.0, ei);
+    vec2 cell = fract(uv * vec2(freq, freq * (uSize.y / max(1.0, uSize.x)))) - 0.5;
+    float lum = dot(c.rgb, vec3(0.299, 0.587, 0.114));
+    float dotM = step(length(cell), sqrt(lum) * 0.62);
+    c.rgb = mix(c.rgb, c.rgb * dotM * 1.25, ei);
   }
   return c;
 }
 
-void main() {
-  vec4 c = fetch(vUv);
-  float a = c.a;
-  vec3 rgb = a > 0.0005 ? c.rgb / a : vec3(0.0);
+vec3 blendRgb(vec3 dst, vec3 src, int mode) {
+  if (mode == 1) return mix(2.0 * dst * src, 1.0 - 2.0 * (1.0 - dst) * (1.0 - src), step(0.5, dst));
+  if (mode == 2) return min(dst, src);
+  if (mode == 3) return max(dst, src);
+  if (mode == 4) return (1.0 - 2.0 * src) * dst * dst + 2.0 * src * dst;
+  if (mode == 5) return abs(dst - src);
+  if (mode == 6) return dst + src - 2.0 * dst * src;
+  return src;
+}
 
-  if (uChroma.a > 0.5) {
+float sdRoundedBox(vec2 p, vec2 b, float r) {
+  vec2 q = abs(p) - b + r;
+  return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+
+void main() {
+  if (uSpecial == 2) {
+    float a = uGradA.a;
+    vec2 dir = vec2(cos(a), sin(a));
+    float t = clamp(dot(vPos - 0.5, dir) + 0.5, 0.0, 1.0);
+    outColor = vec4(mix(uGradA.rgb, uGradB.rgb, t), 1.0);
+    return;
+  }
+  if (uSpecial == 3) {
+    vec2 p = (vPos - 0.5) * uSize;
+    float d = sdRoundedBox(p, uShadowSize.xy * 0.5, uShadowSize.z);
+    float b = max(1.0, uShadow.a);
+    float sa = (1.0 - smoothstep(-b * 0.35, b * 0.65, d)) * uShadowSize.w;
+    outColor = vec4(uShadow.rgb * sa, sa);
+    return;
+  }
+
+  vec2 srcCoord = uSpecial == 1 ? (gl_FragCoord.xy / max(vec2(1.0), uCanvas)) : vUv;
+  vec4 c = fetch(srcCoord);
+  float a = uSpecial == 1 ? 1.0 : c.a;
+  vec3 rgb = uSpecial == 1 ? c.rgb : (a > 0.0005 ? c.rgb / a : vec3(0.0));
+
+  if (uSpecial == 0 && uChroma.a > 0.5) {
     float d = distance(cbcr(uChroma.rgb), cbcr(rgb));
     float m = smoothstep(uChromaP.x, uChromaP.x + uChromaP.y + 0.0001, d);
     a *= m;
     if (uChroma.g > uChroma.r && uChroma.g > uChroma.b) rgb.g = min(rgb.g, mix(max(rgb.r, rgb.b), rgb.g, smoothstep(0.0, 0.35, d - uChromaP.x)));
   }
-  if (uUseMask == 1) {
+  if (uSpecial == 0 && uUseMask == 1) {
     float m = texture(uMask, vUv).r;
     a *= smoothstep(0.32, 0.68, m);
   }
 
+  // Pro Color Grading + Look
+  if (abs(uGrade.x) > 0.001) rgb *= exp2(uGrade.x);
   rgb += uBrightness;
   rgb = (rgb - 0.5) * (1.0 + uContrast) + 0.5;
   float l = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+  if (abs(uGrade.z) > 0.001) rgb += uGrade.z * (1.0 - smoothstep(0.0, 0.55, l)) * (1.0 - rgb) * 0.45;
+  if (abs(uGrade.y) > 0.001) rgb += uGrade.y * smoothstep(0.45, 1.0, l) * 0.35;
   rgb = mix(vec3(l), rgb, 1.0 + uSaturation);
+  if (abs(uGrade.w) > 0.001) {
+    float mx = max(rgb.r, max(rgb.g, rgb.b));
+    float mn = min(rgb.r, min(rgb.g, rgb.b));
+    float sat = mx - mn;
+    rgb = mix(vec3(dot(rgb, vec3(0.2126, 0.7152, 0.0722))), rgb, 1.0 + uGrade.w * (1.0 - sat));
+  }
   rgb.r += uTemp * 0.14;
   rgb.b -= uTemp * 0.14;
   rgb.g -= uTint * 0.1;
@@ -133,20 +329,58 @@ void main() {
   rgb = clamp(rgb, 0.0, 1.0);
   rgb = mix(rgb, uFade.rgb, uFade.a);
 
-  if (uRadius > 0.0) {
-    vec2 p = (vPos - 0.5) * uSize;
-    vec2 q = abs(p) - uSize * 0.5 + uRadius;
-    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - uRadius;
-    a *= 1.0 - smoothstep(-1.5, 0.5, d);
+  // Geometric Shape Mask
+  int sm = int(uMaskOpt.x + 0.5);
+  if (sm > 0) {
+    float aspect = uSize.x / max(1.0, uSize.y);
+    vec2 p = (vPos - 0.5 - uMaskGeo.xy) * vec2(aspect, 1.0);
+    float cs = cos(uMaskOpt.y), sn = sin(uMaskOpt.y);
+    p = vec2(p.x * cs - p.y * sn, p.x * sn + p.y * cs);
+    float fth = max(0.003, uMaskOpt.z);
+    float dMask = 0.0;
+    if (sm == 1) {
+      vec2 rad = max(vec2(0.02), vec2(uMaskGeo.z * aspect, uMaskGeo.w) * 0.5);
+      dMask = (length(p / rad) - 1.0) * min(rad.x, rad.y);
+    } else if (sm == 2) {
+      vec2 hb = max(vec2(0.02), vec2(uMaskGeo.z * aspect, uMaskGeo.w) * 0.5);
+      float rr = clamp(uMaskOpt.w, 0.0, min(hb.x, hb.y));
+      dMask = sdRoundedBox(p, hb, rr);
+    } else if (sm == 3) {
+      dMask = p.y;
+    } else if (sm == 4) {
+      dMask = abs(p.y) - max(0.02, uMaskGeo.w * 0.5);
+    }
+    float mf = 1.0 - smoothstep(-fth, fth, dMask);
+    if (uMaskInv > 0.5) mf = 1.0 - mf;
+    a *= mf;
   }
-  if (uWipe.w > 0.5) {
+
+  // Corner radius & Border
+  if (uSpecial == 0 && (uRadius > 0.0 || uBorder.a > 0.0)) {
+    vec2 p = (vPos - 0.5) * uSize;
+    float d = sdRoundedBox(p, uSize * 0.5, uRadius);
+    if (uRadius > 0.0) a *= 1.0 - smoothstep(-1.5, 0.5, d);
+    if (uBorder.a > 0.0) {
+      float bw = uBorder.a;
+      float bm = smoothstep(-bw - 1.2, -bw, d) * (1.0 - smoothstep(-0.8, 0.8, d));
+      rgb = mix(rgb, uBorder.rgb, bm);
+    }
+  }
+  if (uSpecial == 0 && uWipe.w > 0.5) {
     float along = dot(vPos - 0.5, uWipe.xy) + 0.5;
     float s = 0.06;
     float edge = uWipe.z * (1.0 + s);
     a *= 1.0 - smoothstep(edge - s, edge, along);
   }
   a *= uOpacity;
-  outColor = vec4(rgb * a, a);
+
+  if (uSpecial == 1 || uBlendMode > 0) {
+    vec3 dst = texture(uBg, gl_FragCoord.xy / max(vec2(1.0), uCanvas)).rgb;
+    vec3 blended = uSpecial == 1 ? rgb : blendRgb(dst, rgb, uBlendMode);
+    outColor = vec4(mix(dst, blended, clamp(a, 0.0, 1.0)), 1.0);
+  } else {
+    outColor = vec4(rgb * a, a);
+  }
 }`;
 
 interface TexRec {
@@ -179,6 +413,9 @@ export class Compositor {
   private tex = new Map<string, TexRec>();
   private frame = 0;
   private white!: WebGLTexture;
+  private backdropTex: WebGLTexture | null = null;
+  private backdropW = 0;
+  private backdropH = 0;
   ok = true;
 
   constructor(canvas: HTMLCanvasElement | OffscreenCanvas) {
@@ -197,6 +434,9 @@ export class Compositor {
       });
       (canvas as HTMLCanvasElement).addEventListener('webglcontextrestored', () => {
         this.tex.clear();
+        this.backdropTex = null;
+        this.backdropW = 0;
+        this.backdropH = 0;
         this.init();
         this.ok = true;
       });
@@ -247,6 +487,30 @@ export class Compositor {
       this.canvas.width = w;
       this.canvas.height = h;
     }
+  }
+
+  private captureBackdrop() {
+    const gl = this.gl;
+    const cw = this.canvas.width;
+    const ch = this.canvas.height;
+    if (!this.backdropTex) {
+      this.backdropTex = gl.createTexture()!;
+      gl.bindTexture(gl.TEXTURE_2D, this.backdropTex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      this.backdropW = 0;
+      this.backdropH = 0;
+    } else {
+      gl.bindTexture(gl.TEXTURE_2D, this.backdropTex);
+    }
+    if (this.backdropW !== cw || this.backdropH !== ch) {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, cw, ch, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      this.backdropW = cw;
+      this.backdropH = ch;
+    }
+    gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, cw, ch);
   }
 
   private texFor(key: string, source: TexImageSource | null, dynamic: boolean, version: string | number): TexRec | null {
@@ -307,7 +571,7 @@ export class Compositor {
     return rec;
   }
 
-  render(items: DrawItem[], W: number, H: number, background: string, time: number) {
+  render(items: DrawItem[], W: number, H: number, background: string, time: number, bgOpt?: BgOptions) {
     if (!this.ok) return;
     const gl = this.gl;
     const u = this.u;
@@ -318,50 +582,125 @@ export class Compositor {
     gl.clear(gl.COLOR_BUFFER_BIT);
     gl.useProgram(this.prog);
     gl.bindVertexArray(this.vao);
-    gl.enable(gl.BLEND);
     gl.uniform1i(u.uTex, 0);
     gl.uniform1i(u.uMask, 1);
+    gl.uniform1i(u.uBg, 2);
     gl.uniform1f(u.uTime, time);
+    gl.uniform2f(u.uCanvas, this.canvas.width, this.canvas.height);
+
+    if (bgOpt?.mode === 'gradient') {
+      const [r2, g2, b2] = hexToRgb(bgOpt.color2 ?? '#1a1b24');
+      const ang = ((bgOpt.angle ?? 135) * Math.PI) / 180;
+      gl.disable(gl.BLEND);
+      gl.uniform1i(u.uSpecial, 2);
+      gl.uniform1i(u.uBlendMode, 0);
+      gl.uniformMatrix3fv(u.uMat, false, [2, 0, 0, 0, -2, 0, -1, 1, 1]);
+      gl.uniform2f(u.uFlip, 0, 0);
+      gl.uniform4f(u.uCrop, 0, 0, 1, 1);
+      gl.uniform4f(u.uGradA, br, bg, bb, ang);
+      gl.uniform4f(u.uGradB, r2, g2, b2, 1);
+      gl.uniform4f(u.uMaskOpt, 0, 0, 0, 0);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    }
+
+    gl.enable(gl.BLEND);
 
     for (const it of items) {
-      const rec = this.texFor(it.key, it.source, it.dynamic, it.version);
-      if (!rec) continue;
-      const mask = it.mask ? this.maskFor(it.key + ':mask', it.mask) : null;
-      gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_2D, mask ? mask.tex : this.white);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, rec.tex);
+      const blendIdx = ADV_BLEND_IDX[it.blend] ?? 0;
+      const needsBg = !!it.isAdjustment || blendIdx > 0;
+      const rec = it.isAdjustment ? null : this.texFor(it.key, it.source, it.dynamic, it.version);
+      if (!it.isAdjustment && !rec) continue;
 
-      const sw = it.w * it.scale;
-      const sh = it.h * it.scale;
+      if (needsBg) {
+        this.captureBackdrop();
+        gl.activeTexture(gl.TEXTURE2);
+        gl.bindTexture(gl.TEXTURE_2D, this.backdropTex);
+      }
+
+      const crop = it.crop;
+      const cl = crop?.l ?? 0;
+      const cr = crop?.r ?? 0;
+      const ct = crop?.t ?? 0;
+      const cb = crop?.b ?? 0;
+      const cwf = Math.max(0.05, 1 - cl - cr);
+      const chf = Math.max(0.05, 1 - ct - cb);
+      const sw = it.w * cwf * it.scale;
+      const sh = it.h * chf * it.scale;
       const th = (it.rotation * Math.PI) / 180;
       const cs = Math.cos(th);
       const sn = Math.sin(th);
-      const tx = ((it.cx - 0.5 * sw * cs + 0.5 * sh * sn) * 2) / W - 1;
-      const ty = 1 - ((it.cy - 0.5 * sw * sn - 0.5 * sh * cs) * 2) / H;
-      let pinned = false;
-      if (it.quad) {
-        // unit square → the four pinned corners in clip space
-        const q = it.quad;
-        const dst = [0, 0, 0, 0, 0, 0, 0, 0];
-        for (let i = 0; i < 4; i++) {
-          dst[i * 2] = (q[i * 2] * 2) / W - 1;
-          dst[i * 2 + 1] = 1 - (q[i * 2 + 1] * 2) / H;
-        }
-        const hm = quadToQuad(UNIT_QUAD, dst);
-        if (hm) {
-          const sgn = hm[6] * 0.5 + hm[7] * 0.5 + hm[8] < 0 ? -1 : 1;
-          gl.uniformMatrix3fv(u.uMat, false, [hm[0] * sgn, hm[3] * sgn, hm[6] * sgn, hm[1] * sgn, hm[4] * sgn, hm[7] * sgn, hm[2] * sgn, hm[5] * sgn, hm[8] * sgn]);
-          pinned = true;
-        }
+
+      // Optional drop shadow pass before the layer
+      if (!it.isAdjustment && !it.quad && it.shadow && it.shadow.opacity > 0.005) {
+        const shw = it.shadow;
+        const pad = Math.max(4, shw.blur * 1.6);
+        const ew = sw + pad * 2;
+        const eh = sh + pad * 2;
+        const scx = it.cx + shw.x;
+        const scy = it.cy + shw.y;
+        const stx = ((scx - 0.5 * ew * cs + 0.5 * eh * sn) * 2) / W - 1;
+        const sty = 1 - ((scy - 0.5 * ew * sn - 0.5 * eh * cs) * 2) / H;
+        const [sr, sg, sb] = hexToRgb(shw.color);
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        gl.uniform1i(u.uSpecial, 3);
+        gl.uniform1i(u.uBlendMode, 0);
+        gl.uniformMatrix3fv(u.uMat, false, [(ew * cs * 2) / W, (-ew * sn * 2) / H, 0, (-eh * sn * 2) / W, (-eh * cs * 2) / H, 0, stx, sty, 1]);
+        gl.uniform2f(u.uFlip, 0, 0);
+        gl.uniform4f(u.uCrop, 0, 0, 1, 1);
+        gl.uniform2f(u.uSize, ew, eh);
+        gl.uniform4f(u.uShadow, sr, sg, sb, shw.blur);
+        gl.uniform4f(u.uShadowSize, sw, sh, it.radius, shw.opacity * it.opacity);
+        gl.uniform4f(u.uMaskOpt, 0, 0, 0, 0);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       }
-      if (!pinned) gl.uniformMatrix3fv(u.uMat, false, [(sw * cs * 2) / W, (-sw * sn * 2) / H, 0, (-sh * sn * 2) / W, (-sh * cs * 2) / H, 0, tx, ty, 1]);
-      gl.uniform1f(u.uFlip, it.flipH ? 1 : 0);
-      gl.uniform2f(u.uTexel, 1 / rec.w, 1 / rec.h);
-      gl.uniform2f(u.uSize, sw, sh);
+
+      const mask = !it.isAdjustment && it.mask ? this.maskFor(it.key + ':mask', it.mask) : null;
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, mask ? mask.tex : this.white);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, rec ? rec.tex : this.white);
+
+      if (it.isAdjustment) {
+        gl.uniform1i(u.uSpecial, 1);
+        gl.uniform1i(u.uBlendMode, 0);
+        gl.uniformMatrix3fv(u.uMat, false, [2, 0, 0, 0, -2, 0, -1, 1, 1]);
+        gl.uniform2f(u.uFlip, 0, 0);
+        gl.uniform4f(u.uCrop, 0, 0, 1, 1);
+        gl.uniform2f(u.uTexel, 1 / Math.max(1, this.canvas.width), 1 / Math.max(1, this.canvas.height));
+        gl.uniform2f(u.uSize, W, H);
+      } else {
+        gl.uniform1i(u.uSpecial, 0);
+        gl.uniform1i(u.uBlendMode, blendIdx);
+        const tx = ((it.cx - 0.5 * sw * cs + 0.5 * sh * sn) * 2) / W - 1;
+        const ty = 1 - ((it.cy - 0.5 * sw * sn - 0.5 * sh * cs) * 2) / H;
+        let pinned = false;
+        if (it.quad) {
+          const q = it.quad;
+          const dst = [0, 0, 0, 0, 0, 0, 0, 0];
+          for (let i = 0; i < 4; i++) {
+            dst[i * 2] = (q[i * 2] * 2) / W - 1;
+            dst[i * 2 + 1] = 1 - (q[i * 2 + 1] * 2) / H;
+          }
+          const hm = quadToQuad(UNIT_QUAD, dst);
+          if (hm) {
+            const sgn = hm[6] * 0.5 + hm[7] * 0.5 + hm[8] < 0 ? -1 : 1;
+            gl.uniformMatrix3fv(u.uMat, false, [hm[0] * sgn, hm[3] * sgn, hm[6] * sgn, hm[1] * sgn, hm[4] * sgn, hm[7] * sgn, hm[2] * sgn, hm[5] * sgn, hm[8] * sgn]);
+            pinned = true;
+          }
+        }
+        if (!pinned) gl.uniformMatrix3fv(u.uMat, false, [(sw * cs * 2) / W, (-sw * sn * 2) / H, 0, (-sh * sn * 2) / W, (-sh * cs * 2) / H, 0, tx, ty, 1]);
+        gl.uniform2f(u.uFlip, it.flipH ? 1 : 0, it.flipV ? 1 : 0);
+        gl.uniform4f(u.uCrop, cl, ct, cwf, chf);
+        gl.uniform2f(u.uTexel, 1 / rec!.w, 1 / rec!.h);
+        gl.uniform2f(u.uSize, sw, sh);
+      }
+
       const f = it.filters;
+      const bwRef = it.isAdjustment ? W : Math.max(1, sw);
+      const bhRef = it.isAdjustment ? H : Math.max(1, sh);
       const blurPx = (f.blur / 100) * W * 0.04 + it.blurAdd * (W / 1080);
-      gl.uniform2f(u.uBlur, blurPx / Math.max(1, sw), blurPx / Math.max(1, sh));
+      gl.uniform2f(u.uBlur, blurPx / bwRef, blurPx / bhRef);
       gl.uniform1f(u.uOpacity, it.opacity);
       gl.uniform1f(u.uSharpen, (f.sharpen / 100) * 1.6);
       gl.uniform1f(u.uBrightness, (f.brightness / 100) * 0.45);
@@ -374,6 +713,7 @@ export class Compositor {
       gl.uniform1f(u.uVignette, (f.vignette / 100) * 0.95);
       gl.uniform1f(u.uGrain, (f.grain / 100) * 0.32);
       gl.uniform1f(u.uSplit, (f.rgbSplit / 100) * 0.018);
+      gl.uniform4f(u.uGrade, (f.exposure ?? 0) / 50, (f.highlights ?? 0) / 100, (f.shadows ?? 0) / 100, (f.vibrance ?? 0) / 100);
       gl.uniform1f(u.uRadius, it.radius);
       gl.uniform1i(u.uUseMask, mask ? 1 : 0);
       const [kr, kg, kb] = hexToRgb(it.chroma.color);
@@ -383,10 +723,36 @@ export class Compositor {
       else gl.uniform4f(u.uWipe, 0, 0, 0, 0);
       gl.uniform4f(u.uFade, it.fade[0], it.fade[1], it.fade[2], it.fade[3]);
 
-      if (it.blend === 'screen') gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_COLOR);
-      else if (it.blend === 'add') gl.blendFunc(gl.ONE, gl.ONE);
-      else if (it.blend === 'multiply') gl.blendFunc(gl.DST_COLOR, gl.ONE_MINUS_SRC_ALPHA);
-      else gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      const ef = it.effect;
+      gl.uniform3f(u.uEffect, ef ? (EFFECT_IDX[ef.type] ?? 0) : 0, ef ? ef.intensity / 100 : 0, ef ? ef.speed / 100 : 0.5);
+
+      const sm = it.shapeMask;
+      if (sm && sm.shape !== 'none') {
+        gl.uniform4f(u.uMaskGeo, sm.x, sm.y, sm.w, sm.h);
+        gl.uniform4f(u.uMaskOpt, SHAPE_IDX[sm.shape] ?? 0, (sm.rotation * Math.PI) / 180, sm.feather, sm.radius);
+        gl.uniform1f(u.uMaskInv, sm.invert ? 1 : 0);
+      } else {
+        gl.uniform4f(u.uMaskGeo, 0, 0, 0.5, 0.5);
+        gl.uniform4f(u.uMaskOpt, 0, 0, 0.05, 0);
+        gl.uniform1f(u.uMaskInv, 0);
+      }
+
+      if (it.border && it.border.width > 0) {
+        const [brC, bgC, bbC] = hexToRgb(it.border.color);
+        gl.uniform4f(u.uBorder, brC, bgC, bbC, it.border.width);
+      } else {
+        gl.uniform4f(u.uBorder, 1, 1, 1, 0);
+      }
+
+      if (needsBg) {
+        gl.disable(gl.BLEND);
+      } else {
+        gl.enable(gl.BLEND);
+        if (it.blend === 'screen') gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_COLOR);
+        else if (it.blend === 'add') gl.blendFunc(gl.ONE, gl.ONE);
+        else if (it.blend === 'multiply') gl.blendFunc(gl.DST_COLOR, gl.ONE_MINUS_SRC_ALPHA);
+        else gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      }
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }
 
@@ -403,6 +769,10 @@ export class Compositor {
   dispose() {
     for (const r of this.tex.values()) this.gl.deleteTexture(r.tex);
     this.tex.clear();
+    if (this.backdropTex) {
+      this.gl.deleteTexture(this.backdropTex);
+      this.backdropTex = null;
+    }
     this.gl.getExtension('WEBGL_lose_context')?.loseContext();
     this.ok = false;
   }

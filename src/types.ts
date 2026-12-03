@@ -6,11 +6,12 @@ export interface Track {
   muted: boolean;
   hidden: boolean;
   locked: boolean;
+  solo?: boolean;
 }
 
-export type ClipType = 'video' | 'image' | 'audio' | 'text';
-export type AnimProp = 'x' | 'y' | 'scale' | 'rotation' | 'opacity';
-export type Ease = 'linear' | 'easeIn' | 'easeOut' | 'easeInOut' | 'hold';
+export type ClipType = 'video' | 'image' | 'audio' | 'text' | 'adjustment';
+export type AnimProp = 'x' | 'y' | 'scale' | 'rotation' | 'opacity' | 'volume';
+export type Ease = 'linear' | 'easeIn' | 'easeOut' | 'easeInOut' | 'backOut' | 'bounce' | 'elastic' | 'hold';
 export interface Keyframe {
   t: number;
   v: number;
@@ -30,6 +31,10 @@ export interface Filters {
   vignette: number;
   grain: number;
   rgbSplit: number;
+  exposure: number;
+  highlights: number;
+  shadows: number;
+  vibrance: number;
 }
 
 export interface Chroma {
@@ -38,6 +43,63 @@ export interface Chroma {
   similarity: number;
   smoothness: number;
 }
+
+export interface CropRect {
+  l: number;
+  r: number;
+  t: number;
+  b: number;
+}
+
+export type ShapeMaskType = 'none' | 'circle' | 'rect' | 'linear' | 'mirror';
+export interface ShapeMask {
+  shape: ShapeMaskType;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  rotation: number;
+  feather: number;
+  radius: number;
+  invert: boolean;
+}
+
+export type VideoEffectType =
+  | 'none'
+  | 'glitch'
+  | 'vhs'
+  | 'pixelate'
+  | 'mirror2'
+  | 'mirror4'
+  | 'kaleido'
+  | 'edgeGlow'
+  | 'shake'
+  | 'flash'
+  | 'zoomPulse'
+  | 'halftone'
+  | 'fisheye';
+
+export interface VideoEffect {
+  type: VideoEffectType;
+  intensity: number;
+  speed: number;
+}
+
+export interface ClipBorder {
+  width: number;
+  color: string;
+}
+
+export interface ClipShadow {
+  opacity: number;
+  blur: number;
+  x: number;
+  y: number;
+  color: string;
+}
+
+export type VoiceEffect = 'none' | 'deep' | 'bright' | 'robot' | 'phone' | 'megaphone' | 'echo' | 'underwater';
+export type SpeedRampPreset = 'none' | 'montage' | 'hero' | 'bullet' | 'jumpCut' | 'rampUp' | 'rampDown';
 
 export type TransitionType =
   | 'crossfade'
@@ -61,8 +123,9 @@ export interface Transition {
   duration: number;
 }
 
-export type ClipAnim = 'none' | 'fade' | 'pop' | 'slideUp' | 'slideDown' | 'zoom' | 'typewriter';
-export type BlendMode = 'normal' | 'screen' | 'multiply' | 'add';
+export type ClipAnim = 'none' | 'fade' | 'pop' | 'slideUp' | 'slideDown' | 'slideLeft' | 'slideRight' | 'zoom' | 'spin' | 'blur' | 'bounce' | 'typewriter';
+export type LoopAnim = 'none' | 'pulse' | 'float' | 'spin' | 'shake' | 'blink' | 'swing';
+export type BlendMode = 'normal' | 'screen' | 'multiply' | 'add' | 'overlay' | 'darken' | 'lighten' | 'softLight' | 'difference' | 'exclusion';
 
 export interface Word {
   text: string;
@@ -77,6 +140,9 @@ export interface TextStyle {
   italic: boolean;
   uppercase: boolean;
   color: string;
+  gradientColor?: string;
+  gradientAngle?: number;
+  curve?: number;
   align: 'left' | 'center' | 'right';
   lineHeight: number;
   letterSpacing: number;
@@ -104,6 +170,8 @@ export interface Clip {
   duration: number;
   inPoint: number;
   speed: number;
+  speedRamp?: SpeedRampPreset;
+  reversed?: boolean;
   // visual
   x: number;
   y: number;
@@ -112,25 +180,34 @@ export interface Clip {
   opacity: number;
   fit: 'contain' | 'cover';
   flipH: boolean;
+  flipV?: boolean;
+  crop?: CropRect;
   radius: number;
   blend: BlendMode;
   filters: Filters;
   look: string;
   chroma: Chroma;
+  shapeMask?: ShapeMask;
+  effect?: VideoEffect;
+  border?: ClipBorder;
+  shadow?: ClipShadow;
   removeBg: boolean;
   transitionIn: Transition | null;
   keyframes: Partial<Record<AnimProp, Keyframe[]>>;
   animIn: ClipAnim;
   animOut: ClipAnim;
+  animLoop?: LoopAnim;
   animDur: number;
   // audio
   volume: number;
+  pan?: number;
   muted: boolean;
   fadeIn: number;
   fadeOut: number;
   denoise: boolean;
   enhance: boolean;
   normalize: boolean;
+  voiceEffect?: VoiceEffect;
   // text
   text: string;
   style: TextStyle;
@@ -263,9 +340,14 @@ export interface Project {
   height: number;
   fps: number;
   background: string;
+  bgMode?: 'solid' | 'gradient' | 'blur';
+  bgColor2?: string;
+  bgAngle?: number;
+  bgBlur?: number;
+  markers?: number[];
   tracks: Track[];
   clips: Clip[];
   assets: Asset[];
 }
 
-export type PanelId = 'media' | 'text' | 'captions' | 'voice' | 'looks' | 'transitions' | 'script' | 'tracking' | 'inspector' | null;
+export type PanelId = 'media' | 'overlay' | 'text' | 'captions' | 'voice' | 'looks' | 'effects' | 'stickers' | 'transitions' | 'script' | 'tracking' | 'inspector' | null;

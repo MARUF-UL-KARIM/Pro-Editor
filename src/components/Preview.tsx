@@ -1,14 +1,19 @@
-import { ChevronFirst, ChevronLast, Maximize, Pause, Play, RotateCw, StepBack, StepForward } from 'lucide-react';
+import { Camera, ChevronFirst, ChevronLast, Grid3x3, Maximize, Pause, Play, RotateCw, StepBack, StepForward } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent as RPointerEvent } from 'react';
+import { create } from 'zustand';
+import { saveFrameSnapshot } from '../lib/actions';
+import { collectLayers } from '../lib/anim';
 import { CANVAS_PRESETS } from '../lib/defaults';
 import { engine } from '../lib/engine';
-import { collectLayers } from '../lib/anim';
 import { clipValue, getState, projectDuration, useStore } from '../lib/store';
 import { attachDragDelta } from '../lib/tracking/resolve';
 import { useTrack } from '../lib/tracking/state';
 import { formatTime } from '../lib/util';
 import { TrackingOverlay } from './TrackingOverlay';
-import { cx, IconBtn } from './ui';
+import { Color, cx, IconBtn, Segmented, Slider } from './ui';
+
+type GuideMode = 'none' | 'grid' | 'safe';
+const usePreviewUi = create<{ guide: GuideMode }>(() => ({ guide: 'none' }));
 
 type Mode = 'move' | 'scale' | 'rotate';
 interface Drag {
@@ -28,10 +33,10 @@ interface Drag {
 }
 
 function Overlay({ k }: { k: number }) {
-  // re-render whenever anything that could move the box changes
   useStore((s) => s.project);
   useStore((s) => s.time);
   useStore((s) => s.mediaTick);
+  const guide = usePreviewUi((s) => s.guide);
   const selection = useStore((s) => s.selection);
   const pw = useStore((s) => s.project.width);
   const ph = useStore((s) => s.project.height);
@@ -41,11 +46,9 @@ function Overlay({ k }: { k: number }) {
   const id = selection.length === 1 ? selection[0] : null;
   const box = id ? engine.boxOf(id) : null;
   const track = box ? box.layer.track : null;
-  // While the tracker's selector or point editor is on screen, the layer handles step aside so a stray drag
-  // cannot move the footage that is being tracked.
   const trackTool = useTrack((s) => s.active && (s.tab === 'track' || s.tab === 'edit'));
   const trackBusy = useTrack((s) => s.phase !== 'idle');
-  const editable = box && box.layer.clip.type !== 'audio' && !track?.locked && !trackTool && !trackBusy && !box.layer.quad;
+  const editable = box && box.layer.clip.type !== 'audio' && box.layer.clip.type !== 'adjustment' && !track?.locked && !trackTool && !trackBusy && !box.layer.quad;
 
   const toProject = (e: { clientX: number; clientY: number }) => {
     const r = ref.current!.getBoundingClientRect();
@@ -105,7 +108,6 @@ function Overlay({ k }: { k: number }) {
     const o = { history: false };
     if (d.mode === 'move') {
       const clip = st.project.clips.find((c) => c.id === d.id);
-      // a layer riding on a track is offset in the target's frame: turn the on-screen drag into that offset
       const [mx, my] = clip?.attach ? attachDragDelta(st.project, clip, st.time, p.x - d.x0, p.y - d.y0, collectLayers(st.project, st.time)) : [p.x - d.x0, p.y - d.y0];
       let nx = d.ox + mx / pw;
       let ny = d.oy + my / ph;
@@ -133,6 +135,24 @@ function Overlay({ k }: { k: number }) {
   const handle = "absolute h-3.5 w-3.5 rounded-full border-2 border-ink bg-fg shadow before:absolute before:-inset-3 before:content-['']";
   return (
     <div ref={ref} className="absolute inset-0" style={{ touchAction: 'none' }} onPointerDown={onStageDown} onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={onUp}>
+      {guide === 'grid' && (
+        <div className="pointer-events-none absolute inset-0">
+          <div className="absolute inset-y-0 left-1/3 w-px bg-white/30" />
+          <div className="absolute inset-y-0 left-2/3 w-px bg-white/30" />
+          <div className="absolute inset-x-0 top-1/3 h-px bg-white/30" />
+          <div className="absolute inset-x-0 top-2/3 h-px bg-white/30" />
+        </div>
+      )}
+      {guide === 'safe' && (
+        <div className="pointer-events-none absolute inset-0">
+          <div className="absolute inset-x-0 top-0 h-[14%] bg-black/35" />
+          <div className="absolute inset-x-0 bottom-0 h-[21%] bg-black/35" />
+          <div className="absolute bottom-[21%] right-0 top-[14%] w-[15%] bg-black/35" />
+          <div className="absolute bottom-[21%] left-[4%] right-[15%] top-[14%] rounded border border-dashed border-accent/70">
+            <span className="absolute left-1.5 top-1 rounded bg-black/60 px-1 text-[9px] text-accent">Safe Zone</span>
+          </div>
+        </div>
+      )}
       {guides.v && <div className="pointer-events-none absolute inset-y-0 left-1/2 w-px bg-accent" />}
       {guides.h && <div className="pointer-events-none absolute inset-x-0 top-1/2 h-px bg-accent" />}
       {box && editable && (
@@ -223,19 +243,25 @@ export function Transport({ compact }: { compact: boolean }) {
   const time = useStore((s) => s.time);
   const playing = useStore((s) => s.playing);
   const project = useStore((s) => s.project);
+  const guide = usePreviewUi((s) => s.guide);
   const duration = projectDuration(project);
   const fps = project.fps;
   const [ratioOpen, setRatioOpen] = useState(false);
   const ratio = CANVAS_PRESETS.find((p) => p.w === project.width && p.h === project.height);
+  const bgMode = project.bgMode ?? 'solid';
   const stepF = (n: number) => {
     engine.pause();
     engine.seek(Math.round(getState().time * fps + n) / fps);
   };
+  const cycleGuide = () => {
+    const next: GuideMode = guide === 'none' ? 'grid' : guide === 'grid' ? 'safe' : 'none';
+    usePreviewUi.setState({ guide: next });
+  };
   return (
     <div className="relative flex h-11 shrink-0 items-center gap-1 border-t border-line bg-panel px-2">
-      <div className="flex min-w-0 flex-1 items-center gap-1.5 whitespace-nowrap">
-        <span className="font-mono text-[12.5px] tabular-nums text-fg">{formatTime(time, fps)}</span>
-        <span className="font-mono text-[11.5px] tabular-nums text-faint">/ {compact ? formatTime(duration, fps).slice(0, 5) : formatTime(duration, fps)}</span>
+      <div className="flex min-w-0 flex-1 items-center gap-1 whitespace-nowrap">
+        <span className="font-mono text-[12px] tabular-nums text-fg">{formatTime(time, fps)}</span>
+        <span className="font-mono text-[11px] tabular-nums text-faint">/ {compact ? formatTime(duration, fps).slice(0, 5) : formatTime(duration, fps)}</span>
       </div>
       <div className="flex items-center gap-0.5">
         {!compact && (
@@ -264,9 +290,15 @@ export function Transport({ compact }: { compact: boolean }) {
           </IconBtn>
         )}
       </div>
-      <div className="flex flex-1 items-center justify-end gap-1">
-        <button type="button" onClick={() => setRatioOpen(!ratioOpen)} className="flex h-7 items-center gap-1.5 rounded-lg border border-line px-2 font-mono text-[11.5px] text-muted hover:border-line-strong hover:text-fg" title="Canvas size">
-          <span className="block rounded-[2px] border border-current" style={{ width: project.width >= project.height ? 13 : 13 * (project.width / project.height), height: project.height > project.width ? 13 : 13 * (project.height / project.width) }} />
+      <div className="flex flex-1 items-center justify-end gap-0.5">
+        <IconBtn label={guide === 'none' ? 'Grid & safe zone guides' : guide === 'grid' ? 'Guide: Rule of 3rds' : 'Guide: 9:16 Safe zone'} active={guide !== 'none'} onClick={cycleGuide}>
+          <Grid3x3 size={14} />
+        </IconBtn>
+        <IconBtn label="Save current frame as PNG" onClick={() => void saveFrameSnapshot()}>
+          <Camera size={14} />
+        </IconBtn>
+        <button type="button" onClick={() => setRatioOpen(!ratioOpen)} className="flex h-7 items-center gap-1 rounded-lg border border-line px-1.5 font-mono text-[11px] text-muted hover:border-line-strong hover:text-fg" title="Canvas size & background">
+          <span className="block rounded-[2px] border border-current" style={{ width: project.width >= project.height ? 12 : 12 * (project.width / project.height), height: project.height > project.width ? 12 : 12 * (project.height / project.width) }} />
           {ratio?.label ?? `${project.width}×${project.height}`}
         </button>
         {!compact && (
@@ -277,7 +309,7 @@ export function Transport({ compact }: { compact: boolean }) {
         {ratioOpen && (
           <>
             <div className="fixed inset-0 z-40" onClick={() => setRatioOpen(false)} />
-            <div className="absolute bottom-full right-2 z-50 mb-1 w-56 overflow-hidden rounded-xl border border-line-strong bg-raised py-1 shadow-2xl">
+            <div className="absolute bottom-full right-2 z-50 mb-1 w-64 overflow-hidden rounded-xl border border-line-strong bg-raised py-1 shadow-2xl">
               {CANVAS_PRESETS.map((p) => (
                 <button
                   key={p.id}
@@ -286,19 +318,42 @@ export function Transport({ compact }: { compact: boolean }) {
                     getState().setCanvas(p.w, p.h);
                     setRatioOpen(false);
                   }}
-                  className={cx('flex w-full items-center gap-3 px-3 py-2 text-left hover:bg-hover', ratio?.id === p.id && 'text-accent')}
+                  className={cx('flex w-full items-center gap-3 px-3 py-1.5 text-left hover:bg-hover', ratio?.id === p.id && 'text-accent')}
                 >
                   <span className="flex w-5 justify-center">
-                    <span className="block rounded-[2px] border border-current" style={{ width: p.w >= p.h ? 16 : 16 * (p.w / p.h), height: p.h > p.w ? 16 : 16 * (p.h / p.w) }} />
+                    <span className="block rounded-[2px] border border-current" style={{ width: p.w >= p.h ? 15 : 15 * (p.w / p.h), height: p.h > p.w ? 15 : 15 * (p.h / p.w) }} />
                   </span>
                   <span className="font-mono text-[12px]">{p.label}</span>
                   <span className="truncate text-[11px] text-muted">{p.hint}</span>
                 </button>
               ))}
-              <label className="mt-1 flex cursor-pointer items-center justify-between border-t border-line px-3 py-2 text-[12px] text-muted">
-                Canvas background
-                <input type="color" className="oc-color" aria-label="Canvas background colour" value={project.background} onChange={(e) => getState().patchProject({ background: e.target.value })} />
-              </label>
+              <div className="mt-1 space-y-2 border-t border-line px-3 py-2">
+                <div className="flex items-center justify-between text-[11px] text-muted">
+                  <span>Canvas fill</span>
+                  <Color value={project.background} onChange={(v) => getState().patchProject({ background: v })} label="Canvas background colour" />
+                </div>
+                <Segmented
+                  value={bgMode}
+                  onChange={(v) => getState().patchProject({ bgMode: v })}
+                  options={[
+                    { value: 'solid', label: 'Solid' },
+                    { value: 'gradient', label: 'Gradient' },
+                    { value: 'blur', label: 'Blur Video' },
+                  ]}
+                />
+                {bgMode === 'gradient' && (
+                  <div className="space-y-1.5 pt-0.5">
+                    <div className="flex items-center justify-between text-[11px] text-muted">
+                      <span>Second colour</span>
+                      <Color value={project.bgColor2 ?? '#1a1b24'} onChange={(v) => getState().patchProject({ bgColor2: v })} label="Gradient second colour" />
+                    </div>
+                    <Slider label="Angle" value={project.bgAngle ?? 135} min={0} max={360} def={135} format={(v) => `${v}°`} onChange={(v) => getState().patchProject({ bgAngle: v })} />
+                  </div>
+                )}
+                {bgMode === 'blur' && (
+                  <Slider label="Backdrop blur" value={project.bgBlur ?? 45} min={5} max={100} def={45} format={(v) => `${v}%`} onChange={(v) => getState().patchProject({ bgBlur: v })} />
+                )}
+              </div>
             </div>
           </>
         )}

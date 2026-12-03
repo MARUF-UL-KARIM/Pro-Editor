@@ -1,5 +1,7 @@
-import { Plus } from 'lucide-react';
+import { Plus, Trash2, Upload } from 'lucide-react';
+import { useRef } from 'react';
 import { DEFAULT_STYLE, TEXT_PRESETS, type TextPreset } from '../../lib/defaults';
+import { removeCustomFont, uploadCustomFonts, useCustomFonts } from '../../lib/fonts';
 import { getState, useStore } from '../../lib/store';
 import { rgba } from '../../lib/util';
 import { Btn, PanelHeader } from '../ui';
@@ -12,20 +14,80 @@ function addPreset(p: TextPreset | null) {
   st.addTextClip({ text: p ? p.sample : 'Your text', name: p?.name ?? 'Text', style, ...(p?.clip ?? {}) });
 }
 
+function addWithFont(family: string, label: string) {
+  const st = getState();
+  const k = Math.min(st.project.width, st.project.height) / 1080;
+  const style = { ...DEFAULT_STYLE, fontFamily: family, weight: 400, fontSize: Math.round(112 * k) };
+  st.addTextClip({ text: 'আপনার লেখা', name: label, style });
+}
+
 export function TextPanel() {
   useStore((s) => s.project.width);
+  const customFonts = useCustomFonts();
+  const fontFile = useRef<HTMLInputElement>(null);
+
   return (
     <div className="flex h-full min-h-0 flex-col">
       <PanelHeader
         title="Text"
         sub="Added at the playhead. Drag it on the preview to place it."
         right={
-          <Btn variant="primary" size="sm" onClick={() => addPreset(null)}>
-            <Plus size={13} /> Add text
-          </Btn>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <Btn size="sm" onClick={() => fontFile.current?.click()} title="Upload .ttf, .otf, .woff or .woff2 font">
+              <Upload size={12} /> Font
+            </Btn>
+            <Btn variant="primary" size="sm" onClick={() => addPreset(null)}>
+              <Plus size={13} /> Add text
+            </Btn>
+            <input
+              ref={fontFile}
+              type="file"
+              accept=".ttf,.otf,.woff,.woff2"
+              multiple
+              hidden
+              onChange={async (e) => {
+                const files = e.target.files ? [...e.target.files] : [];
+                e.target.value = '';
+                if (!files.length) return;
+                const added = await uploadCustomFonts(files);
+                if (!added.length) return getState().toast('Could not load font file (.ttf/.otf/.woff2)', 'error');
+                getState().toast(`Loaded font “${added[0].label}”`, 'ok');
+              }}
+            />
+          </div>
         }
       />
       <div className="scroll-thin min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pb-4">
+        {customFonts.length > 0 && (
+          <div className="mb-3 space-y-1.5">
+            <div className="text-[10.5px] font-semibold uppercase tracking-[0.08em] text-muted">Uploaded fonts</div>
+            <div className="flex flex-wrap gap-1.5">
+              {customFonts.map((f) => (
+                <div key={f.id} className="inline-flex items-center overflow-hidden rounded-lg border border-line bg-raised">
+                  <button
+                    type="button"
+                    onClick={() => addWithFont(f.family, f.label)}
+                    className="px-2.5 py-1.5 text-[12px] text-fg hover:bg-hover"
+                    style={{ fontFamily: `"${f.family}"` }}
+                  >
+                    {f.label}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Delete ${f.label}`}
+                    onClick={async () => {
+                      await removeCustomFont(f.id);
+                      getState().toast(`Removed ${f.label}`, 'info');
+                    }}
+                    className="border-l border-line px-1.5 py-1.5 text-faint hover:bg-hover hover:text-danger"
+                  >
+                    <Trash2 size={11} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
         <div className="grid grid-cols-2 gap-2">
           {TEXT_PRESETS.map((p) => {
             const s = { ...DEFAULT_STYLE, ...p.style };

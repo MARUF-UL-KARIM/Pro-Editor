@@ -767,8 +767,8 @@ export async function openFrameSource(asset: Asset, startSrc: number, longSide: 
     let rvfcBlocked = false;
     let seekCursor = Math.max(0, startSrc) - step;
     let lastConsumeAt = performance.now();
-    let avgConsumeMs = 95;
-    let avgCaptureMs = 35;
+    let avgConsumeMs = 45;
+    let avgCaptureMs = 18;
 
     const wake = () => {
       const fn = waiter;
@@ -780,11 +780,9 @@ export async function openFrameSource(asset: Asset, startSrc: number, longSide: 
       if (queue.length >= 12) {
         try { el.playbackRate = 0.25; } catch { /* ignore */ }
       } else {
-        const paceMs = Math.max(avgConsumeMs, avgCaptureMs * 1.35, 34);
-        const targetFps = Math.min(30, Math.max(6, 1000 / paceMs));
-        const desired = queue.length <= 1 && avgCaptureMs < 20
-          ? Math.min(1.0, Math.max(0.35, targetFps * frameDuration))
-          : Math.min(0.85, Math.max(0.25, targetFps * frameDuration));
+        const paceMs = Math.max(avgConsumeMs, avgCaptureMs * 1.15, 28);
+        const targetFps = Math.min(30, Math.max(8, 1000 / paceMs));
+        const desired = Math.min(1.0, Math.max(0.32, targetFps * frameDuration));
         try {
           if (Math.abs(el.playbackRate - desired) > 0.08) el.playbackRate = desired;
         } catch {

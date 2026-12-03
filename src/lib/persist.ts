@@ -1,17 +1,47 @@
 import type { Project } from '../types';
 import { idbGet, idbSet } from './db';
+import { initCustomFonts } from './fonts';
 import { restoreMedia } from './media';
 import { makeClip, useStore } from './store';
 
 export function sanitizeProject(p: Project): Project {
+  const rawTracks = p.tracks ?? [];
+  const videoTracks = rawTracks.filter((t) => t.kind === 'video');
+  const tracks =
+    videoTracks.length === 1
+      ? (() => {
+          const next = [...rawTracks];
+          const idx = next.findIndex((t) => t.kind === 'video');
+          next.splice(idx >= 0 ? idx : 0, 0, { id: 't_overlay_default', kind: 'video', name: 'Overlay 1', muted: false, hidden: false, locked: false });
+          return next;
+        })()
+      : rawTracks;
   return {
     ...p,
     version: 1,
     fps: p.fps || 30,
     background: p.background || '#000000',
-    tracks: p.tracks ?? [],
+    bgMode: p.bgMode ?? 'solid',
+    bgColor2: p.bgColor2 ?? '#1a1b24',
+    bgAngle: p.bgAngle ?? 135,
+    bgBlur: p.bgBlur ?? 45,
+    markers: Array.isArray(p.markers) ? p.markers : [],
+    tracks,
     assets: p.assets ?? [],
-    clips: (p.clips ?? []).map((c) => ({ ...makeClip({ type: c.type, trackId: c.trackId }), ...c, filters: { ...makeClip({ type: c.type, trackId: c.trackId }).filters, ...(c.filters ?? {}) }, style: { ...makeClip({ type: c.type, trackId: c.trackId }).style, ...(c.style ?? {}) } })),
+    clips: (p.clips ?? []).map((c) => {
+      const def = makeClip({ type: c.type, trackId: c.trackId });
+      return {
+        ...def,
+        ...c,
+        filters: { ...def.filters, ...(c.filters ?? {}) },
+        style: { ...def.style, ...(c.style ?? {}) },
+        crop: { ...def.crop!, ...(c.crop ?? {}) },
+        shapeMask: { ...def.shapeMask!, ...(c.shapeMask ?? {}) },
+        effect: { ...def.effect!, ...(c.effect ?? {}) },
+        border: { ...def.border!, ...(c.border ?? {}) },
+        shadow: { ...def.shadow!, ...(c.shadow ?? {}) },
+      };
+    }),
   };
 }
 
@@ -19,6 +49,7 @@ let timer: ReturnType<typeof setTimeout> | null = null;
 
 /** Load the autosaved project from IndexedDB and keep it saved from now on. */
 export async function initPersistence() {
+  void initCustomFonts();
   try {
     const saved = await idbGet<Project>('kv', 'project');
     if (saved && saved.tracks?.length) {

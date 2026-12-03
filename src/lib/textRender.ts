@@ -27,7 +27,9 @@ export function setFontListener(fn: () => void) {
   onFontsReady = fn;
 }
 export function clearTextCache() {
+  fontEpoch++;
   cache.clear();
+  onFontsReady?.();
 }
 
 export const fontString = (s: TextStyle, px = s.fontSize) => `${s.italic ? 'italic ' : ''}${s.weight} ${px}px "${s.fontFamily}"`;
@@ -109,6 +111,8 @@ export function renderText(clip: Clip, projectW: number, activeWord: number, rev
   }
   const spaceW = mctx.measureText(' ').width;
   const maxW = Math.max(60, s.maxWidth * projectW);
+  const curveVal = s.curve ?? 0;
+  const curved = Math.abs(curveVal) > 2;
   const lines: Token[][] = [];
   let index = 0;
   for (const para of raw.split('\n')) {
@@ -117,7 +121,7 @@ export function renderText(clip: Clip, projectW: number, activeWord: number, rev
     let lw = 0;
     for (const word of words) {
       const w = mctx.measureText(word).width;
-      if (line.length && lw + spaceW + w > maxW) {
+      if (!curved && line.length && lw + spaceW + w > maxW) {
         lines.push(line);
         line = [];
         lw = 0;
@@ -134,13 +138,15 @@ export function renderText(clip: Clip, projectW: number, activeWord: number, rev
   const m = mctx.measureText('Hg');
   const asc = m.fontBoundingBoxAscent || s.fontSize * 0.8;
   const desc = m.fontBoundingBoxDescent || s.fontSize * 0.2;
-  const hasBg = s.bgOpacity > 0.001;
+  const hasBg = !curved && s.bgOpacity > 0.001;
   const hlPadX = s.fontSize * 0.14;
   const hlPadY = s.fontSize * 0.04;
-  const pad = Math.ceil((hasBg ? s.bgPadding : 0) + s.strokeWidth / 2 + s.shadowBlur * 1.5 + Math.abs(s.shadowY) + (s.highlight === 'box' ? hlPadX : 0) + 6);
+  const sagPad = curved ? Math.ceil(contentW * (Math.abs(curveVal) / 100) * 0.38 + s.fontSize * 0.6) : 0;
+  const padX = Math.ceil((hasBg ? s.bgPadding : 0) + s.strokeWidth / 2 + s.shadowBlur * 1.5 + Math.abs(s.shadowY) + (s.highlight === 'box' ? hlPadX : 0) + (curved ? s.fontSize * 0.6 : 6));
+  const padY = padX + sagPad;
 
-  const w = Math.ceil(contentW + pad * 2);
-  const h = Math.ceil(contentH + pad * 2);
+  const w = Math.ceil(contentW + padX * 2);
+  const h = Math.ceil(contentH + padY * 2);
   const canvas = document.createElement('canvas');
   canvas.width = Math.max(2, Math.ceil(w * qq));
   canvas.height = Math.max(2, Math.ceil(h * qq));
@@ -158,7 +164,7 @@ export function renderText(clip: Clip, projectW: number, activeWord: number, rev
 
   const lineX = (l: Token[]) => {
     const lw = lineW(l);
-    return s.align === 'left' ? pad : s.align === 'right' ? pad + contentW - lw : pad + (contentW - lw) / 2;
+    return s.align === 'left' ? padX : s.align === 'right' ? padX + contentW - lw : padX + (contentW - lw) / 2;
   };
 
   if (hasBg) {
@@ -166,34 +172,23 @@ export function renderText(clip: Clip, projectW: number, activeWord: number, rev
     lines.forEach((l, i) => {
       if (!l.length) return;
       const lw = lineW(l);
-      const y0 = pad + i * lineH - (i === 0 ? s.bgPadding : 0);
-      const y1 = pad + (i + 1) * lineH + (i === lines.length - 1 ? s.bgPadding : 0);
+      const y0 = padY + i * lineH - (i === 0 ? s.bgPadding : 0);
+      const y1 = padY + (i + 1) * lineH + (i === lines.length - 1 ? s.bgPadding : 0);
       roundRect(ctx, lineX(l) - s.bgPadding, y0, lw + s.bgPadding * 2, y1 - y0 + 0.5, s.bgRadius);
       ctx.fill();
     });
   }
 
-  let budget = shown;
-  const draws: { text: string; x: number; y: number; tk: Token }[] = [];
-  lines.forEach((l, i) => {
-    let x = lineX(l);
-    const y = pad + i * lineH + (lineH - (asc + desc)) / 2 + asc;
-    for (const tk of l) {
-      if (budget <= 0) break;
-      const text = tk.text.length <= budget ? tk.text : tk.text.slice(0, budget);
-      budget -= text.length;
-      draws.push({ text, x, y, tk });
-      x += tk.w + spaceW;
-    }
-  });
-
-  if (s.highlight === 'box' && activeWord >= 0) {
-    const d = draws.find((x) => x.tk.index === activeWord);
-    if (d) {
-      ctx.fillStyle = s.highlightColor;
-      roundRect(ctx, d.x - hlPadX, d.y - asc - hlPadY, d.tk.w + hlPadX * 2, asc + desc + hlPadY * 2, s.fontSize * 0.18);
-      ctx.fill();
-    }
+  let gradFill: CanvasGradient | null = null;
+  if (s.gradientColor) {
+    const ang = ((s.gradientAngle ?? 90) * Math.PI) / 180;
+    const gx = Math.cos(ang) * (contentW * 0.5);
+    const gy = Math.sin(ang) * (contentH * 0.5);
+    const gcx = w / 2;
+    const gcy = h / 2;
+    gradFill = ctx.createLinearGradient(gcx - gx, gcy - gy, gcx + gx, gcy + gy);
+    gradFill.addColorStop(0, s.color);
+    gradFill.addColorStop(1, s.gradientColor);
   }
 
   const shadowOn = s.shadowBlur > 0 || s.shadowY !== 0;
@@ -203,20 +198,88 @@ export function renderText(clip: Clip, projectW: number, activeWord: number, rev
     ctx.shadowOffsetX = 0;
     ctx.shadowOffsetY = on ? s.shadowY * qq : 0;
   };
-  if (s.strokeWidth > 0) {
-    setShadow(shadowOn);
-    ctx.strokeStyle = s.strokeColor;
-    ctx.lineWidth = s.strokeWidth;
-    for (const d of draws) ctx.strokeText(d.text, d.x, d.y);
-    setShadow(false);
-  } else setShadow(shadowOn);
-  for (const d of draws) {
-    ctx.fillStyle = s.highlight === 'color' && d.tk.index === activeWord ? s.highlightColor : s.color;
-    ctx.fillText(d.text, d.x, d.y);
+
+  if (curved) {
+    const lineText = lines.map((l) => l.map((tk) => tk.text).join(' ')).join(' ').trim();
+    const chars = lineText.match(/[^\p{M}]\p{M}*/gu) ?? Array.from(lineText);
+    const visibleChars = chars.slice(0, reveal >= 1 ? chars.length : Math.floor(chars.length * Math.max(0, reveal)));
+    const charWidths = visibleChars.map((ch) => Math.max(1, mctx.measureText(ch).width + s.letterSpacing));
+    const totalW = charWidths.reduce((a, b) => a + b, 0);
+    const k = clampVal(curveVal / 100, -1, 1);
+    const thetaSpan = Math.max(0.08, Math.abs(k) * Math.PI * 1.35);
+    const R = Math.max(s.fontSize * 1.1, totalW / thetaSpan);
+    const archH = R * (1 - Math.cos(thetaSpan * 0.5));
+    const cx = w / 2;
+    const cy = k > 0 ? h / 2 + R - archH * 0.5 + asc * 0.25 : h / 2 - R + archH * 0.5 + asc * 0.25;
+    let cursor = -totalW / 2;
+    const placeGlyph = (drawStroke: boolean) => {
+      cursor = -totalW / 2;
+      for (let i = 0; i < visibleChars.length; i++) {
+        const cw = charWidths[i];
+        const mid = cursor + cw * 0.5;
+        const ang = (k > 0 ? 1 : -1) * (mid / R);
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(ang);
+        ctx.translate(-cw * 0.5, k > 0 ? -R : R);
+        if (drawStroke) ctx.strokeText(visibleChars[i], 0, 0);
+        else ctx.fillText(visibleChars[i], 0, 0);
+        ctx.restore();
+        cursor += cw;
+      }
+    };
+    if (s.strokeWidth > 0) {
+      setShadow(shadowOn);
+      ctx.strokeStyle = s.strokeColor;
+      ctx.lineWidth = s.strokeWidth;
+      placeGlyph(true);
+      setShadow(false);
+    } else setShadow(shadowOn);
+    ctx.fillStyle = gradFill ?? s.color;
+    placeGlyph(false);
+  } else {
+    let budget = shown;
+    const draws: { text: string; x: number; y: number; tk: Token }[] = [];
+    lines.forEach((l, i) => {
+      let x = lineX(l);
+      const y = padY + i * lineH + (lineH - (asc + desc)) / 2 + asc;
+      for (const tk of l) {
+        if (budget <= 0) break;
+        const text = tk.text.length <= budget ? tk.text : tk.text.slice(0, budget);
+        budget -= text.length;
+        draws.push({ text, x, y, tk });
+        x += tk.w + spaceW;
+      }
+    });
+
+    if (s.highlight === 'box' && activeWord >= 0) {
+      const d = draws.find((x) => x.tk.index === activeWord);
+      if (d) {
+        ctx.fillStyle = s.highlightColor;
+        roundRect(ctx, d.x - hlPadX, d.y - asc - hlPadY, d.tk.w + hlPadX * 2, asc + desc + hlPadY * 2, s.fontSize * 0.18);
+        ctx.fill();
+      }
+    }
+
+    if (s.strokeWidth > 0) {
+      setShadow(shadowOn);
+      ctx.strokeStyle = s.strokeColor;
+      ctx.lineWidth = s.strokeWidth;
+      for (const d of draws) ctx.strokeText(d.text, d.x, d.y);
+      setShadow(false);
+    } else setShadow(shadowOn);
+    for (const d of draws) {
+      ctx.fillStyle = s.highlight === 'color' && d.tk.index === activeWord ? s.highlightColor : (gradFill ?? s.color);
+      ctx.fillText(d.text, d.x, d.y);
+    }
   }
 
   const res: TextRender = { canvas, w, h, key };
   cache.set(key, res);
   if (cache.size > MAX_CACHE) cache.delete(cache.keys().next().value!);
   return res;
+}
+
+function clampVal(n: number, lo: number, hi: number) {
+  return Math.max(lo, Math.min(hi, n));
 }

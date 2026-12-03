@@ -41,12 +41,13 @@ import {
 import { useEffect, useMemo, useState, type ComponentType, type ReactNode } from 'react';
 import { engine } from '../../lib/engine';
 import { clipEnd, getState, useStore } from '../../lib/store';
+import { rectQuad } from '../../lib/tracking/math';
 import { connectAt, deleteAt, MOTION_COMPONENTS, motionAt, moveSample, segEnd, segmentAt, segStart, setAdjust, smoothAt, splitAt, trackingStats } from '../../lib/tracking/motion';
 import { anchorToCentre, anchorToTracker, lockOf, placeLock, stashLock, toggleLock } from '../../lib/tracking/lock';
 import { assetAspect, trackerCentreCanvas } from '../../lib/tracking/resolve';
 import { LANDMARKS } from '../../lib/tracking/semantic';
-import { attachClip, commitTracking, detachClip, detectPreview, projectTimeOf, refreshEdgePreview, retrack, sourceTimeOf, startTracking, stopTracking } from '../../lib/tracking/session';
-import { effectiveSettings, isSemantic, useTrack, type TrackTab } from '../../lib/tracking/state';
+import { attachClip, commitTracking, detachClip, detectPreview, projectTimeOf, refreshEdgePreview, regionFor, retrack, sourceTimeOf, startTracking, stopTracking } from '../../lib/tracking/session';
+import { defaultRegion, effectiveSettings, isSemantic, rectOf, useTrack, type TrackTab } from '../../lib/tracking/state';
 import type { Clip, ClipAttach, MotionComponent, MotionFilter, TrackerKind, TrackMask, TrackMotionModel, TrackMoveMode, TrackRegionShape, TrackSelectionMode } from '../../types';
 import { Btn, cx, Field, Note, PanelHeader, Progress, Section, Segmented, Select, Slider, Toggle } from '../ui';
 
@@ -330,6 +331,40 @@ function TrackTab({ clip }: { clip: Clip }) {
   const aspect = assetAspect(project, clip);
   const lockHolding = !!(clip.tracking?.lock?.enabled || (lockDraft?.clipId === clip.id && lockDraft.enabled));
   const edgeInfo = s.edgeTrack && edgePreview && edgePreview.clipId === clip.id ? edgePreview : null;
+  const hasRegionSliders = s.tracker !== 'frame' && s.tracker !== 'dual' && (!semantic || s.selection === 'area');
+  const curRegion = hasRegionSliders ? regionFor(clip, aspect, raw) : null;
+  const curRect = curRegion ? rectOf(curRegion, aspect) : null;
+  const defSide = 0.28 * Math.min(aspect, 1);
+  const defW = Math.round(((defSide / aspect) * 100) * 10) / 10;
+  const defH = Math.round((defSide * 100) * 10) / 10;
+  const updateRegionRect = (patch: { cx?: number; cy?: number; w?: number; h?: number }) => {
+    if (!curRegion || !curRect) return;
+    if (patch.cx !== undefined || patch.cy !== undefined) {
+      const dx = (patch.cx ?? curRect.cx) - curRect.cx;
+      const dy = (patch.cy ?? curRect.cy) - curRect.cy;
+      useTrack.getState().setRegion(clip.id, curRegion.map((v, i) => v + (i % 2 ? dy : dx)));
+      return;
+    }
+    const nw = Math.max(0.02, patch.w ?? curRect.w);
+    const nh = Math.max(0.02, patch.h ?? curRect.h);
+    if (s.shape === 'quad' && curRect.w > 1e-4 && curRect.h > 1e-4) {
+      const sx = nw / curRect.w;
+      const sy = nh / curRect.h;
+      const c = Math.cos(curRect.rot);
+      const sn = Math.sin(curRect.rot);
+      const next: number[] = [];
+      for (let i = 0; i < 4; i++) {
+        const dx = (curRegion[i * 2] - curRect.cx) * aspect;
+        const dy = curRegion[i * 2 + 1] - curRect.cy;
+        const lx = (dx * c + dy * sn) * sx;
+        const ly = (-dx * sn + dy * c) * sy;
+        next.push(curRect.cx + (lx * c - ly * sn) / aspect, curRect.cy + lx * sn + ly * c);
+      }
+      useTrack.getState().setRegion(clip.id, next);
+      return;
+    }
+    useTrack.getState().setRegion(clip.id, rectQuad(curRect.cx, curRect.cy, nw, nh, s.shape === 'circle' ? 0 : curRect.rot, aspect));
+  };
 
   // face / hands / body: show what the model sees in the current frame so a target can be picked
   useEffect(() => {
@@ -524,6 +559,67 @@ function TrackTab({ clip }: { clip: Clip }) {
               {!inClip ? 'Move the playhead onto the clip to detect targets.' : detecting && found === null ? 'Wait for detection to finish before starting tracking.' : found === 0 ? 'Nothing detected in this frame. Choose a frame where the subject is visible.' : found ? `${found} detected — tap one on the preview to choose it${s.selection === 'points' ? ', then tap a point' : s.selection === 'area' ? ', then place the area' : ''}.` : 'Detecting…'}
             </p>
           </>
+        )}
+        {hasRegionSliders && curRect && (
+          <div className="space-y-1.5 rounded-xl border border-line bg-ink/40 p-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-semibold uppercase tracking-[0.09em] text-muted">
+                {s.shape === 'circle' ? 'Tracking circle' : s.shape === 'quad' ? 'Tracking quad' : 'Tracking box'}
+              </span>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => useTrack.getState().setRegion(clip.id, defaultRegion(aspect))}
+                className="text-[11px] text-faint hover:text-fg disabled:opacity-40"
+              >
+                Reset
+              </button>
+            </div>
+            <Slider
+              label="X-axis"
+              value={curRect.cx * 100}
+              min={0}
+              max={100}
+              step={0.5}
+              def={50}
+              disabled={busy}
+              format={(v) => `${Math.round(v * 10) / 10}%`}
+              onChange={(v) => updateRegionRect({ cx: v / 100 })}
+            />
+            <Slider
+              label="Y-axis"
+              value={curRect.cy * 100}
+              min={0}
+              max={100}
+              step={0.5}
+              def={50}
+              disabled={busy}
+              format={(v) => `${Math.round(v * 10) / 10}%`}
+              onChange={(v) => updateRegionRect({ cy: v / 100 })}
+            />
+            <Slider
+              label="Width (Length)"
+              value={curRect.w * 100}
+              min={2}
+              max={100}
+              step={0.5}
+              def={defW}
+              disabled={busy}
+              format={(v) => `${Math.round(v * 10) / 10}%`}
+              onChange={(v) => updateRegionRect({ w: v / 100 })}
+            />
+            <Slider
+              label="Height"
+              value={curRect.h * 100}
+              min={2}
+              max={100}
+              step={0.5}
+              def={defH}
+              disabled={busy}
+              format={(v) => `${Math.round(v * 10) / 10}%`}
+              onChange={(v) => updateRegionRect({ h: v / 100 })}
+            />
+          </div>
         )}
         {s.tracker === 'dual' && <p className="text-[11px] leading-snug text-faint">Drag anchors A and B onto two distinct details of the same object. The distance between them drives scale; the angle drives rotation.</p>}
         {(s.tracker === 'flow' || s.tracker === 'features' || s.tracker === 'object' || s.tracker === 'frame') && (

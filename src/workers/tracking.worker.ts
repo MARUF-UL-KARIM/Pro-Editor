@@ -60,7 +60,12 @@ function loadNano(base: string) {
         return new Uint8Array(await res.arrayBuffer());
       };
       const [bb, hd] = await Promise.all([fetchModel('nanotrack_backbone_dyn.onnx'), fetchModel('nanotrack_head_sim.onnx')]);
-      const opts = { executionProviders: ['wasm'], graphOptimizationLevel: 'all' as const };
+      const opts = {
+        executionProviders: ['wasm'],
+        graphOptimizationLevel: 'all' as const,
+        enableCpuMemArena: true,
+        enableMemPattern: true,
+      };
       let backbone: OrtSession;
       let head: OrtSession;
       try {

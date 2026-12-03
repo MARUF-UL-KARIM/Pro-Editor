@@ -1,8 +1,10 @@
 import type { Clip, Project } from '../types';
 import type { Layer } from './anim';
 import type { DrawItem, MaskData } from './compositor';
+import { DEFAULT_BORDER, DEFAULT_CROP, DEFAULT_EFFECT, DEFAULT_FILTERS, DEFAULT_SHADOW, DEFAULT_SHAPE_MASK } from './defaults';
 import { runtime } from './runtime';
 import { renderText } from './textRender';
+import { clamp } from './util';
 
 export interface SceneIO {
   /** current frame for a video clip (element, canvas or VideoFrame) */
@@ -26,19 +28,92 @@ const textQuality = (pixelScale: number, scale: number) => Math.min(3, Math.max(
 
 export function layerBaseSize(project: Project, layer: Layer, pixelScale: number): { w: number; h: number } {
   const c = layer.clip;
+  if (c.type === 'adjustment') return { w: project.width, h: project.height };
   if (c.type === 'text') {
     const r = renderText(c, project.width, layer.activeWord, 1, textQuality(pixelScale, layer.scale));
     return { w: r.w, h: r.h };
   }
-  return mediaBaseSize(project, c);
+  const base = mediaBaseSize(project, c);
+  const crop = c.crop ?? DEFAULT_CROP;
+  return {
+    w: base.w * Math.max(0.05, 1 - crop.l - crop.r),
+    h: base.h * Math.max(0.05, 1 - crop.t - crop.b),
+  };
 }
 
 export function buildDrawItems(project: Project, layers: Layer[], io: SceneIO): DrawItem[] {
   const items: DrawItem[] = [];
   const W = project.width;
   const H = project.height;
+
+  if (project.bgMode === 'blur') {
+    const primary = layers.find((l) => !l.tail && (l.clip.type === 'video' || l.clip.type === 'image'));
+    if (primary) {
+      const pc = primary.clip;
+      const src = pc.type === 'video' ? io.video(pc) : ((pc.assetId && runtime.get(pc.assetId)?.image) || null);
+      if (src) {
+        const a = project.assets.find((x) => x.id === pc.assetId);
+        const aw = a?.width || W;
+        const ah = a?.height || H;
+        const cov = Math.max(W / aw, H / ah);
+        items.push({
+          key: pc.type === 'image' ? 'bgimg:' + pc.assetId : 'bgvid:' + pc.id,
+          source: src,
+          dynamic: pc.type === 'video',
+          version: 1,
+          w: aw * cov,
+          h: ah * cov,
+          cx: W / 2,
+          cy: H / 2,
+          scale: 1.06,
+          rotation: primary.rotation,
+          opacity: 1,
+          flipH: pc.flipH,
+          flipV: pc.flipV,
+          filters: { ...DEFAULT_FILTERS, blur: clamp(project.bgBlur ?? 45, 5, 100), brightness: -22 },
+          blurAdd: 0,
+          chroma: { enabled: false, color: '#00d639', similarity: 0.22, smoothness: 0.1 },
+          mask: null,
+          wipe: null,
+          fade: [0, 0, 0, 0],
+          radius: 0,
+          blend: 'normal',
+        });
+      }
+    }
+  }
+
   for (const l of layers) {
     const c = l.clip;
+    if (c.type === 'adjustment') {
+      items.push({
+        key: 'adj:' + c.id,
+        source: null,
+        dynamic: false,
+        version: 1,
+        w: W,
+        h: H,
+        cx: W / 2,
+        cy: H / 2,
+        scale: 1,
+        rotation: 0,
+        opacity: clamp(l.opacity, 0, 1),
+        flipH: false,
+        filters: c.filters,
+        blurAdd: l.blurAdd,
+        chroma: c.chroma,
+        mask: null,
+        wipe: null,
+        fade: l.fade,
+        radius: 0,
+        blend: 'normal',
+        effect: c.effect ?? DEFAULT_EFFECT,
+        shapeMask: c.shapeMask ?? DEFAULT_SHAPE_MASK,
+        isAdjustment: true,
+      });
+      continue;
+    }
+
     let source: TexImageSource | null = null;
     let w = 0;
     let h = 0;
@@ -68,8 +143,13 @@ export function buildDrawItems(project: Project, layers: Layer[], io: SceneIO): 
       const ready = !(typeof HTMLVideoElement !== 'undefined' && source instanceof HTMLVideoElement) || (source.readyState >= 2 && source.videoWidth > 0);
       if (ready) mask = io.segment(c.id, source, c.type === 'image' ? 'still' : io.stamp(c, l));
     }
-    const sw = w * l.scale;
-    const sh = h * l.scale;
+    const crop = c.type === 'text' ? DEFAULT_CROP : (c.crop ?? DEFAULT_CROP);
+    const visW = w * Math.max(0.05, 1 - crop.l - crop.r);
+    const visH = h * Math.max(0.05, 1 - crop.t - crop.b);
+    const sw = visW * l.scale;
+    const sh = visH * l.scale;
+    const border = c.border ?? DEFAULT_BORDER;
+    const shadow = c.shadow ?? DEFAULT_SHADOW;
     items.push({
       key,
       source,
@@ -81,12 +161,18 @@ export function buildDrawItems(project: Project, layers: Layer[], io: SceneIO): 
       cy: H / 2 + l.y * H,
       scale: l.scale,
       rotation: l.rotation,
-      opacity: Math.max(0, Math.min(1, l.opacity)),
+      opacity: clamp(l.opacity, 0, 1),
       flipH: c.flipH,
+      flipV: c.flipV,
+      crop: c.type === 'text' ? undefined : crop,
       filters: c.filters,
       blurAdd: l.blurAdd,
       chroma: c.chroma,
       mask: mask && c.type === 'image' ? { ...mask } : mask,
+      shapeMask: c.type === 'text' ? undefined : c.shapeMask,
+      effect: c.type === 'text' ? undefined : c.effect,
+      border: c.type === 'text' || border.width <= 0 ? undefined : border,
+      shadow: c.type === 'text' || shadow.opacity <= 0.005 ? undefined : shadow,
       wipe: l.wipe,
       fade: l.fade,
       radius: c.type === 'text' ? 0 : (c.radius / 100) * Math.min(sw, sh) * 0.5,
