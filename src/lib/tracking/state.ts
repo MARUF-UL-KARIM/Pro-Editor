@@ -139,9 +139,12 @@ export function effectiveSettings(s: TrackSettings): TrackSettings {
     o.edgeSensitivity = o.edgeSensitivity ?? 55;
     o.edgeDots = o.edgeDots ?? 32;
     o.edgePreview = o.edgePreview ?? true;
+    // Strong tracker lives inside the tracking circle, so it only exists while Edge Track is on
+    o.strongTracker = !!o.strongTracker;
     return o;
   }
   o.edgeTrack = false;
+  o.strongTracker = false;
   if (o.tracker === 'object') {
     if (o.shape === 'quad') o.shape = 'rectangle';
     o.followRotation = false;

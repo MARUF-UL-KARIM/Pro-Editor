@@ -11,6 +11,7 @@
 //     constellation, yielding rock-steady sub-pixel accuracy without cumulative frame-to-frame drift.
 
 import type { TrackMask, TrackMotionModel } from '../../types';
+import { DepthField, circleOf, colorDistance, dotColorAt } from './appearance';
 import {
   applyX,
   applyY,
@@ -610,6 +611,8 @@ export interface EdgeTrackerOptions {
   sensitivity: number;
   maxDots: number;
   mask: TrackMask;
+  /** Strong tracker: weigh every dot by how well its colour and depth still match what it was seeded on */
+  strong?: boolean;
 }
 
 interface CroppedPyr {
@@ -639,6 +642,16 @@ export class EdgeTracker {
   private weights = new Float32Array(0);
   /** Surviving frame count for each dot */
   private age = new Uint16Array(0);
+  /** Strong tracker: colour each dot was seeded on (r, g, b) */
+  private dotRef = new Float32Array(0);
+  /** Strong tracker: depth cue each dot was seeded on */
+  private dotDepth = new Float32Array(0);
+  /** Strong tracker: depth cue of the current frame, built for the tracking circle only */
+  private depthField: DepthField | null = null;
+  private sColor = new Float32Array(3);
+  private strong = false;
+  /** RGBA of the frame being processed (Strong tracker reads dot colours from it) */
+  private rgba: Uint8ClampedArray | null = null;
   private n = 0;
   /** Reference frame → current frame transform */
   private M: Mat3 = identity();
@@ -701,6 +714,23 @@ export class EdgeTracker {
 
   constructor(o: EdgeTrackerOptions) {
     this.o = o;
+    this.strong = !!o.strong;
+  }
+
+  /** Strong tracker: how well a dot at (x, y) still matches the colour and depth it was seeded on (0.3–1). */
+  private appearanceWeight(x: number, y: number, i: number): number {
+    const rgba = this.rgba;
+    if (!rgba || this.dotRef.length < (i + 1) * 3) return 1;
+    const c = dotColorAt(rgba, this.frameW, this.frameH, x, y, this.sColor, 2);
+    const cd = colorDistance(c, [this.dotRef[i * 3], this.dotRef[i * 3 + 1], this.dotRef[i * 3 + 2]]);
+    const col = 1 - Math.min(1, cd / 0.55);
+    let dep = 1;
+    if (this.depthField && this.dotDepth.length > i) {
+      const d = this.depthField.at(x, y);
+      const r = this.dotDepth[i];
+      if (d > 1e-3 || r > 1e-3) dep = 1 - Math.min(1, Math.abs(Math.log((d + 0.5) / (r + 0.5))) / 1.2);
+    }
+    return 0.3 + 0.7 * (0.6 * col + 0.4 * dep);
   }
 
   private ensureSolveBufs(n: number) {
@@ -741,6 +771,12 @@ export class EdgeTracker {
   /** Worker skips full-frame pyramid construction; EdgeTracker builds only a tiny local ROI crop pyramid! */
   get pyramidLevels() {
     return 0;
+  }
+
+  /** Strong tracker: tell the dots which way the target is moving, so the next crop and the LK warm start follow it. */
+  hint(vx: number, vy: number) {
+    this.vx = vx;
+    this.vy = vy;
   }
 
   /** Initial edge dots in frame pixel coords [x, y, status, ...] for immediate frame-0 feedback. */
@@ -845,12 +881,16 @@ export class EdgeTracker {
     const normals = new Float32Array((this.n + m) * 2);
     const weights = new Float32Array(this.n + m);
     const age = new Uint16Array(this.n + m);
+    const dotRef = new Float32Array((this.n + m) * 3);
+    const dotDepth = new Float32Array(this.n + m);
 
     pts.set(this.pts.subarray(0, this.n * 2));
     off.set(this.off.subarray(0, this.n * 2));
     normals.set(this.normals.subarray(0, this.n * 2));
     weights.set(this.weights.subarray(0, this.n));
     age.set(this.age.subarray(0, this.n));
+    dotRef.set(this.dotRef.subarray(0, this.n * 3));
+    dotDepth.set(this.dotDepth.subarray(0, this.n));
 
     for (let i = 0; i < m; i++) {
       const gx = res.dots[i * 2] + crop.ox;
@@ -862,6 +902,15 @@ export class EdgeTracker {
       normals[(this.n + i) * 2] = res.normals[i * 2];
       normals[(this.n + i) * 2 + 1] = res.normals[i * 2 + 1];
       weights[this.n + i] = res.weights[i];
+      if (this.strong) {
+        if (f.rgba) {
+          const c = dotColorAt(f.rgba, this.frameW, this.frameH, gx, gy, this.sColor, 2);
+          dotRef[(this.n + i) * 3] = c[0];
+          dotRef[(this.n + i) * 3 + 1] = c[1];
+          dotRef[(this.n + i) * 3 + 2] = c[2];
+        }
+        dotDepth[this.n + i] = this.depthField ? this.depthField.at(gx, gy) : 0;
+      }
     }
 
     this.pts = pts;
@@ -869,6 +918,8 @@ export class EdgeTracker {
     this.normals = normals;
     this.weights = weights;
     this.age = age;
+    this.dotRef = dotRef;
+    this.dotDepth = dotDepth;
     this.n += m;
   }
 
@@ -883,9 +934,14 @@ export class EdgeTracker {
     return { patch: ep.patch, std: ep.std, lvl, sq };
   }
 
-  init(f: TrackerFrame, quad: ArrayLike<number>): string | null {
+  /**
+   * Start (or re-start) tracking at `quad`. With `keepTemplates` the reference appearance learned earlier is
+   * kept — that is how the Strong tracker re-locks onto a target that came back into the picture.
+   */
+  init(f: TrackerFrame, quad: ArrayLike<number>, keepTemplates = false): string | null {
     this.frameW = f.w;
     this.frameH = f.h;
+    this.rgba = f.rgba;
     const k = Math.max(f.w, f.h) / 480;
     // Aperture-safe regularized LK tracks BOTH 2D corners AND 1D edge ridges cleanly across lighting shifts
     this.lk = { radius: 7, iterations: 14, epsilon: 0.012, minEigen: 0.35, regularize: 0.45 };
@@ -903,6 +959,9 @@ export class EdgeTracker {
     this.normals = new Float32Array(0);
     this.weights = new Float32Array(0);
     this.age = new Uint16Array(0);
+    this.dotRef = new Float32Array(0);
+    this.dotDepth = new Float32Array(0);
+    this.depthField = null;
     this.n = 0;
     this.vx = 0;
     this.vy = 0;
@@ -914,12 +973,16 @@ export class EdgeTracker {
     const cy = quadCy(this.roi);
     const qSize = quadSize(this.roi);
     const crop = this.makeCrop(f, cx, cy, qSize);
+    if (this.strong && f.rgba) {
+      const c = circleOf(this.roi, f.w, f.h);
+      this.depthField = c ? DepthField.build(f.rgba, f.w, f.h, c) : null;
+    }
 
     this.seedEdges(f, crop, f.mask, this.o.maxDots);
     if (this.n < 2) return 'low-detail';
 
     const t = this.extractCropPatch(crop, this.roi);
-    this.tplInit = t.std > 1.2 ? t.patch.slice() : null;
+    if (!keepTemplates || !this.tplInit) this.tplInit = t.std > 1.2 ? t.patch.slice() : null;
     this.tplRecent = t.std > 1.2 ? t.patch.slice() : null;
     this.prevCrop = crop;
     return null;
@@ -1007,6 +1070,9 @@ export class EdgeTracker {
         }
         const ageBoost = 1 + Math.min(0.55, this.age[i] * 0.035);
         weights[i] = (this.weights[i] * ageBoost) / (1 + err[i] * 0.1 + Math.sqrt(bd2) * 0.35);
+        // Strong tracker: a dot whose colour or depth no longer matches what it was seeded on has probably slid
+        // onto something else, so it counts for less in the collective fit.
+        if (this.strong) weights[i] *= this.appearanceWeight(fwdGlobal[i * 2], fwdGlobal[i * 2 + 1], i);
         use[nUse++] = i;
       }
     }
@@ -1213,6 +1279,14 @@ export class EdgeTracker {
       this.normals[k * 2 + 1] = this.normals[i * 2 + 1];
       this.weights[k] = this.weights[i];
       this.age[k] = Math.min(60000, this.age[i] + 1);
+      if (this.strong && this.dotRef.length >= (i + 1) * 3) {
+        if (f.rgba) {
+          const c = dotColorAt(f.rgba, this.frameW, this.frameH, x, y, this.sColor, 2);
+          for (let ch = 0; ch < 3; ch++) this.dotRef[k * 3 + ch] = this.dotRef[i * 3 + ch] * 0.85 + c[ch] * 0.15;
+        }
+        if (this.depthField) this.dotDepth[k] = this.dotDepth[i] * 0.85 + this.depthField.at(x, y) * 0.15;
+        else this.dotDepth[k] = this.dotDepth[i];
+      }
       k++;
     }
     this.n = k;
@@ -1242,6 +1316,11 @@ export class EdgeTracker {
 
   step(f: TrackerFrame): StepOut {
     this.frameNo++;
+    this.rgba = f.rgba;
+    if (this.strong && f.rgba) {
+      const c = circleOf(this.roi, f.w, f.h);
+      this.depthField = c ? DepthField.build(f.rgba, f.w, f.h, c) : null;
+    }
     const cx = quadCx(this.roi);
     const cy = quadCy(this.roi);
     const qSize = quadSize(this.roi);

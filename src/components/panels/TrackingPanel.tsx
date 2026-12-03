@@ -30,6 +30,7 @@ import {
   ScanFace,
   ScanSearch,
   Scissors,
+  ShieldCheck,
   Sparkles,
   Square,
   Trash2,
@@ -48,6 +49,7 @@ import { assetAspect, trackerCentreCanvas } from '../../lib/tracking/resolve';
 import { LANDMARKS } from '../../lib/tracking/semantic';
 import { attachClip, commitTracking, detachClip, detectPreview, projectTimeOf, refreshEdgePreview, regionFor, retrack, sourceTimeOf, startTracking, stopTracking } from '../../lib/tracking/session';
 import { defaultRegion, effectiveSettings, isSemantic, rectOf, useTrack, type TrackTab } from '../../lib/tracking/state';
+import { TARGET_TRACK_FPS } from '../../lib/tracking/guard';
 import type { Clip, ClipAttach, MotionComponent, MotionFilter, TrackerKind, TrackMask, TrackMotionModel, TrackMoveMode, TrackRegionShape, TrackSelectionMode } from '../../types';
 import { Btn, cx, Field, Note, PanelHeader, Progress, Section, Segmented, Select, Slider, Toggle } from '../ui';
 
@@ -294,7 +296,9 @@ function LiveAnalyzingCard({ lockHolding }: { lockHolding: boolean }) {
           <span className={cx('h-2 w-2 rounded-full oc-pulse', state ? 'bg-warn' : 'bg-ok')} />
           {status || 'Working…'}
         </span>
-        <span className="font-mono text-[11px] tabular-nums text-muted">{phase === 'analyzing' ? `${frames} frames · ${speed.toFixed(0)} fps` : ''}</span>
+        <span title={`Measured from the tracker steps that actually finished. Target ≈ ${TARGET_TRACK_FPS} fps.`} className="font-mono text-[11px] tabular-nums text-muted">
+          {phase === 'analyzing' ? `${frames} frames · ${speed > 0 ? speed.toFixed(1) : '–'} fps measured` : ''}
+        </span>
       </div>
       <Progress value={phase === 'analyzing' ? progress : null} />
       <Btn variant="soft" className="w-full" onClick={stopTracking} disabled={phase === 'stopping' || phase === 'committing'}>
@@ -470,6 +474,23 @@ function TrackTab({ clip }: { clip: Clip }) {
                 disabled={busy}
                 onChange={(v) => set({ edgePreview: v })}
               />
+              <div className={cx('rounded-lg border p-2 transition-colors', s.strongTracker ? 'border-accent/45 bg-accent/[0.07]' : 'border-line bg-ink/40')}>
+                <Toggle
+                  label={
+                    <span className="inline-flex items-center gap-1.5">
+                      <ShieldCheck size={13} className={s.strongTracker ? 'text-accent' : 'text-muted'} />
+                      <span>Strong tracker</span>
+                      {s.strongTracker && (
+                        <span className="rounded-full bg-accent/15 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold uppercase tracking-[0.08em] text-accent">On</span>
+                      )}
+                    </span>
+                  }
+                  hint="Combines dot colour, depth and the object tracker with the edge dots — all read only inside the circle. A target that leaves the picture or goes behind something is detected again when it comes back. Off: no colour or depth work runs."
+                  value={!!s.strongTracker}
+                  disabled={busy}
+                  onChange={(v) => set({ strongTracker: v })}
+                />
+              </div>
               <div className="flex items-center justify-between gap-2 pt-0.5 text-[10.5px]">
                 <span className={cx('font-mono tabular-nums', edgeInfo && edgeInfo.dotCount < 4 ? 'text-warn' : 'text-muted')}>
                   {!inClip

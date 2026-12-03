@@ -20,6 +20,7 @@ import { addSegment, DEFAULT_ADJUST, makeSegment, segEnd, segmentAt, segStart } 
 import { assetAspect, makeAttach } from './resolve';
 import { detectEntities, ensureLandmarker, landmarkerReady, SemanticTracker } from './semantic';
 import { conformRegion, defaultRegion, dualQuad, effectiveSettings, FULL_FRAME, isSemantic, trackState, useTrack, type LiveTrack } from './state';
+import { FpsMeter, Pacer, TARGET_TRACK_FPS, demoteRepeatedLocks } from './guard';
 
 const MESSAGES: Record<string, string> = {
   'low-detail': 'Low detail. Try a different area or adjust settings',
@@ -121,6 +122,9 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
   const semantic = isSemantic(settings.tracker) ? settings.tracker : null;
 
   cancel = false;
+  // Real, measured tracking speed (completed tracker steps only) and the pacing that keeps the load near the target
+  const fps = new FpsMeter(12);
+  const pacer = new Pacer(TARGET_TRACK_FPS);
   ui.patch({ phase: 'preparing', status: 'Preparing…', progress: 0, frames: 0, speed: 0, live: null, detected: null });
   let source: FrameSource | null = null;
   let live: LiveTrack | null = null;
@@ -221,7 +225,7 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
               tick: s.tick + 1,
               frames: n,
               progress: Math.min(1, (t - srcStart) / (limit - srcStart)),
-              speed: (n * 1000) / Math.max(1, now - began),
+              speed: fps.fps,
               status: r.state ? 'Searching' : 'Analyzing',
             }));
             engine.seek(projectTimeOf(clip, t));
@@ -229,6 +233,8 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
           } else if (n % 2 === 0) {
             await uiYield();
           }
+          fps.mark();
+          await pacer.wait();
         }
       } else {
         // Pipelined decode + worker tracking + overlapped HUD update
@@ -253,7 +259,7 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
               tick: s.tick + 1,
               frames: live!.t.length - 1,
               progress: Math.min(1, (lastT - srcStart) / (limit - srcStart)),
-              speed: ((n - 1) * 1000) / Math.max(1, preNow - began),
+              speed: fps.fps,
               status: lastState ? 'Searching' : settings.edgeTrack ? 'Edge tracking' : 'Analyzing',
             }));
             if (preNow - lastSeek >= 1000) {
@@ -266,6 +272,7 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
             lastUi = performance.now();
           }
           const r = await stepPromise;
+          fps.mark();
           live.t.push(t);
           for (let k = 0; k < 8; k++) live.q.push(r.quad[k]);
           live.c.push(r.conf);
@@ -277,6 +284,7 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
             lost = true;
             break;
           }
+          await pacer.wait();
         }
       }
       frameDuration = source.frameDuration || frameDuration;
@@ -336,7 +344,7 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
                 tick: s.tick + 1,
                 frames: live!.t.length - 1,
                 progress: Math.min(1, (lastT - srcStart) / (limit - srcStart)),
-                speed: ((n - 1) * 1000) / Math.max(1, preNow - began),
+                speed: fps.fps,
                 status: lastState ? 'Searching' : 'Normal tracking',
               }));
               if (preNow - lastSeek >= 1000) {
@@ -349,6 +357,7 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
               lastUi = performance.now();
             }
             const r = await stepPromise;
+            fps.mark();
             live.t.push(t);
             for (let k = 0; k < 8; k++) live.q.push(r.quad[k]);
             live.c.push(r.conf);
@@ -360,6 +369,7 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
               lost = true;
               break;
             }
+            await pacer.wait();
           }
         } finally {
           engine.setTrackingFrame(clipId, null);
@@ -444,6 +454,7 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
                 msk = segmentStill(gapSource.canvas) ?? undefined;
               }
               const r = await stepTracker(gapSource.read(), msk);
+              fps.mark();
               predQuads[gi] = r.quad;
               predConfs[gi] = r.conf;
               predStates[gi] = r.state;
@@ -452,6 +463,7 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
                 gapLost = true;
                 break;
               }
+              await pacer.wait();
             }
 
             // Step once onto resumeIdx to measure endpoint discrepancy for seamless drift-free stitching
@@ -576,7 +588,7 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
                       tick: s.tick + 1,
                       frames: live!.t.length - 1,
                       progress: Math.min(1, (lastT - srcStart) / (limit - srcStart)),
-                      speed: ((nTail - 1) * 1000) / Math.max(1, preNow - began),
+                      speed: fps.fps,
                       status: lastState ? 'Searching' : 'Normal tracking missed parts',
                     }));
                     if (preNow - lastSeek >= 1000) {
@@ -589,6 +601,7 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
                     lastUi = performance.now();
                   }
                   const r = await stepPromise;
+                  fps.mark();
                   live.t.push(t);
                   for (let k = 0; k < 8; k++) live.q.push(r.quad[k]);
                   live.c.push(r.conf);
@@ -600,6 +613,7 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
                     lost = true;
                     break;
                   }
+                  await pacer.wait();
                 }
               }
             }
@@ -621,6 +635,8 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
   trackState().patch({ phase: 'committing', status: 'Saving the track…' });
   let committed = false;
   if (live) {
+    // a lock that keeps failing at the same place is the same mistake repeating: it never reaches the committed motion
+    demoteRepeatedLocks(live);
     // a track never ends on frames where the target was not actually seen
     let end = live.t.length;
     while (end > 1 && live.s[end - 1] === 1) end--;

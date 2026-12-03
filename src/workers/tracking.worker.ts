@@ -4,6 +4,7 @@
 import type { TrackSettings } from '../types';
 import { EdgeTracker } from '../lib/tracking/edgeTracker';
 import { NanoTracker, type OrtLike, type OrtSession } from '../lib/tracking/nano';
+import { StrongEdgeTracker } from '../lib/tracking/strongTracker';
 import { DualTracker, PointTracker, type MaskImage, type StepOut, type TrackerFrame } from '../lib/tracking/pointTracker';
 import { buildPyramid, grayFromRGBA } from '../lib/tracking/vision';
 
@@ -132,13 +133,28 @@ self.onmessage = async (e: MessageEvent<InMsg>) => {
       skipFullPyramid = edgeMode || s.tracker === 'object' || s.tracker === 'flow' || s.tracker === 'features' || s.tracker === 'dual';
       needsColour = skipFullPyramid;
       if (edgeMode) {
-        tracker = new EdgeTracker({
+        const edgeOpts = {
           model: s.model,
           followSize: s.followSize,
           sensitivity: s.edgeSensitivity ?? 55,
           maxDots: s.edgeDots ?? 32,
           mask: s.mask,
-        });
+        };
+        if (s.strongTracker) {
+          // Strong tracker: edge dots + dot colour + depth cue + the object tracker, with re-detection of a target
+          // that left the picture or went behind something. The object tracker is optional — without it the colour
+          // and depth cues still work.
+          let nano: NanoTracker | null = null;
+          try {
+            const n = await loadNano(m.modelBase!);
+            nano = new NanoTracker(n.ort, n.backbone, n.head, { followSize: s.followSize, mask: s.mask });
+          } catch (err) {
+            console.warn('Strong tracker: object tracker unavailable, continuing with colour + depth', err);
+          }
+          tracker = new StrongEdgeTracker({ ...edgeOpts, nano });
+        } else {
+          tracker = new EdgeTracker(edgeOpts);
+        }
       } else if (s.tracker === 'object') {
         const n = await loadNano(m.modelBase!);
         tracker = new NanoTracker(n.ort, n.backbone, n.head, { followSize: s.followSize, mask: s.mask });

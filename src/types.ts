@@ -254,6 +254,12 @@ export interface TrackSettings {
   edgeDots?: number;
   /** Show the live detected-edge contour overlay inside the tracking circle */
   edgePreview?: boolean;
+  /**
+   * Strong tracker (Edge Track only): fuses dot colour, a depth cue, the edge dots and the object tracker inside the
+   * tracking circle, and re-detects a target that left the picture or went behind something when it comes back.
+   * Colour and depth work runs only while this is on, and only inside the circle.
+   */
+  strongTracker?: boolean;
 }
 
 export interface MotionAdjust {

@@ -14,6 +14,7 @@
 //               never hard-aborts mid-clip; scans global appearance proposals + sweeping 383×383 tiles
 //               across the whole frame against the multi-view gallery until target returns.
 import { OneEuro } from './math';
+import { MistakeLedger } from './guard';
 import type { MaskImage, StepOut, TrackerFrame } from './pointTracker';
 
 export interface OrtTensor {
@@ -43,6 +44,7 @@ const LR = 0.30;
 const PATCH_N = 25;
 const PATCH_LEN = PATCH_N * PATCH_N;
 const HIST_BINS = 80; // 64 RGB (4×4×4) + 16 luma
+const HIST_COARSE = 12; // 8 RGB (2×2×2) + 4 luma — survives blur and lighting shifts
 const MAX_VIEWS = 6; // slot 0 = immutable zf0 anchor + up to 5 diverse crisp viewpoints
 
 const hann = (() => {
@@ -151,6 +153,17 @@ export class NanoTracker {
   private rawPy = 0;
   private vx = 0;
   private vy = 0;
+  /** smoothed change of velocity, used to lead the search window on accelerating targets */
+  private ax = 0;
+  private ay = 0;
+  /** sharpness of the target on the first frame; a drop against it means motion blur / defocus */
+  private sharpRef = 0;
+  private blur = 0;
+  private lastEscalate = -99;
+  /** places where a re-acquired lock failed again, so the same wrong target is not picked repeatedly */
+  private ledger = new MistakeLedger();
+  private lastRelock: { x: number; y: number; frame: number } | null = null;
+  private relockFails = 0;
   private tw = 0;
   private th = 0;
   private rawTw = 0;
@@ -180,9 +193,12 @@ export class NanoTracker {
   // Zero-drift inner patch lock & universal appearance descriptor
   private patchPrev = new Float32Array(PATCH_LEN);
   private patchTemp = new Float32Array(PATCH_LEN);
+  private patchAnchor = new Float32Array(PATCH_LEN);
   private hasPatchPrev = false;
   private hist0 = new Float32Array(HIST_BINS);
   private histTmp = new Float32Array(HIST_BINS);
+  private histC0 = new Float32Array(HIST_COARSE);
+  private histCTmp = new Float32Array(HIST_COARSE);
   private lumaGridPrev = new Float32Array(0);
   private lumaGridCurr = new Float32Array(0);
   private lumaW = 0;
@@ -380,8 +396,7 @@ export class NanoTracker {
     return data;
   }
 
-  private mean(f: TrackerFrame) {
-    const rgba = f.rgba!;
+  private mean(f: TrackerFrame) {    const rgba = f.rgba!;
     let b = 0, g = 0, r = 0, n = 0;
     const step = 4 * 67;
     for (let i = 0; i < rgba.length; i += step) {
@@ -391,6 +406,75 @@ export class NanoTracker {
       n++;
     }
     this.avg = n > 0 ? [b / n, g / n, r / n] : [0, 0, 0];
+  }
+
+  /** Mean gradient strength inside the target box (sampled coarsely). Low values mean blur. */
+  private sharpnessAt(f: TrackerFrame, cx: number, cy: number): number {
+    const rgba = f.rgba!;
+    const { w, h } = f;
+    const span = Math.max(6, Math.min(this.rawTw, this.rawTh) * 0.5);
+    const G = 7;
+    let sum = 0;
+    let n = 0;
+    for (let gy = 0; gy < G; gy++) {
+      const y = Math.round(cy + (((gy + 0.5) / G) * 2 - 1) * span);
+      if (y < 1 || y >= h - 1) continue;
+      for (let gx = 0; gx < G; gx++) {
+        const x = Math.round(cx + (((gx + 0.5) / G) * 2 - 1) * span);
+        if (x < 1 || x >= w - 1) continue;
+        const p = (y * w + x) << 2;
+        const r0 = 77 * rgba[p - 4] + 150 * rgba[p - 3] + 29 * rgba[p - 2];
+        const r1 = 77 * rgba[p + 4] + 150 * rgba[p + 5] + 29 * rgba[p + 6];
+        const u0 = 77 * rgba[p - 4 * w] + 150 * rgba[p - 4 * w + 1] + 29 * rgba[p - 4 * w + 2];
+        const u1 = 77 * rgba[p + 4 * w] + 150 * rgba[p + 4 * w + 1] + 29 * rgba[p + 4 * w + 2];
+        sum += Math.abs(r1 - r0) + Math.abs(u1 - u0);
+        n++;
+      }
+    }
+    return n ? sum / n / 512 : 0;
+  }
+
+  /** 0 = as crisp as on the first frame, 1 = heavily blurred (motion blur, defocus). */
+  private blurAt(f: TrackerFrame): number {
+    if (this.sharpRef < 0.4) return 0;
+    const now = this.sharpnessAt(f, this.rawPx, this.rawPy);
+    const b = 1 - now / this.sharpRef;
+    return b < 0 ? 0 : b > 1 ? 1 : b;
+  }
+
+  /** Score the gallery at a candidate position without touching any tracker state (confirms a re-detection). */
+  async verifyAt(f: TrackerFrame, x: number, y: number, size: number): Promise<{ score: number; x: number; y: number; w: number; h: number }> {
+    if (!f.rgba || !this.gallery.length) return { score: 0, x, y, w: size, h: size };
+    const sum = this.rawTw + this.rawTh;
+    const sz = Math.max(12, Math.sqrt((this.rawTw + CONTEXT * sum) * (this.rawTh + CONTEXT * sum)));
+    const scaleZ = EXEMPLAR / sz;
+    const sx = sz * (INSTANCE / EXEMPLAR);
+    const xf = await this.embed(this.crop(f, x, y, sx, INSTANCE, null, this.xCropBuf), INSTANCE);
+    const res = await this.evalViewsOnFeature(xf, x, y, scaleZ, 0, true);
+    const hSim = this.histSimAt(f, res.hit.x, res.hit.y, res.hit.w, res.hit.h, res.viewIdx);
+    return { score: res.hit.score * (0.6 + 0.4 * hSim), x: res.hit.x, y: res.hit.y, w: res.hit.w, h: res.hit.h };
+  }
+
+  /** Move onto a re-detected target, keeping the gallery and the calibrated bias. */
+  relocate(f: TrackerFrame, x: number, y: number, w: number, h: number) {
+    this.rawPx = this.px = this.lastGoodX = x;
+    this.rawPy = this.py = this.lastGoodY = y;
+    this.rawTw = this.tw = Math.max(6, w);
+    this.rawTh = this.th = Math.max(6, h);
+    this.vx = 0;
+    this.vy = 0;
+    this.ax = 0;
+    this.ay = 0;
+    this.searching = 0;
+    this.reacqCand = null;
+    this.fx.reset(x);
+    this.fy.reset(y);
+    this.fw.reset(this.rawTw);
+    this.fh.reset(this.rawTh);
+    if (f.rgba) {
+      this.samplePatch(f, x, y, this.rawTw, this.rawTh, this.patchPrev);
+      this.hasPatchPrev = true;
+    }
   }
 
   private async embed(data: Float32Array, size: number): Promise<OrtTensor> {
@@ -467,8 +551,9 @@ export class NanoTracker {
   }
 
   /** Center-weighted universal RGB + Luma histogram over [cx ± bw*0.42, cy ± bh*0.42]. */
-  private extractHist(f: TrackerFrame, cx: number, cy: number, bw: number, bh: number, out: Float32Array, mask: MaskImage | null = null) {
+  private extractHist(f: TrackerFrame, cx: number, cy: number, bw: number, bh: number, out: Float32Array, mask: MaskImage | null = null, coarse?: Float32Array) {
     out.fill(0);
+    if (coarse) coarse.fill(0);
     const rgba = f.rgba!;
     const { w, h } = f;
     const hw = Math.max(4, bw * 0.42);
@@ -497,12 +582,17 @@ export class NanoTracker {
         const lum = ((77 * r + 150 * g + 29 * b) >> 12); // 0..15
         out[rgbBin] += wt * 0.72;
         out[64 + lum] += wt * 0.28;
+        if (coarse) {
+          coarse[(r >> 7) << 2 | (g >> 7) << 1 | (b >> 7)] += wt * 0.72;
+          coarse[8 + (lum >> 2)] += wt * 0.28;
+        }
         wSum += wt;
       }
     }
     if (wSum > 0) {
       const inv = 1 / wSum;
       for (let i = 0; i < HIST_BINS; i++) out[i] *= inv;
+      if (coarse) for (let i = 0; i < HIST_COARSE; i++) coarse[i] *= inv;
     }
   }
 
@@ -552,7 +642,15 @@ export class NanoTracker {
     this.tileCursor = 0;
     this.activeViewIdx = 0;
     this.reacqCand = null;
+    this.ax = 0;
+    this.ay = 0;
+    this.blur = 0;
+    this.lastEscalate = -99;
+    this.lastRelock = null;
+    this.relockFails = 0;
+    this.ledger = new MistakeLedger();
     this.mean(f);
+    this.sharpRef = this.sharpnessAt(f, this.rawPx, this.rawPy);
 
     const sum = this.rawTw + this.rawTh;
     const sz = Math.max(12, Math.sqrt((this.rawTw + CONTEXT * sum) * (this.rawTh + CONTEXT * sum)));
@@ -562,7 +660,7 @@ export class NanoTracker {
     const zfData = new Float32Array(zfOut.data);
     const zfTensor = new this.ort.Tensor('float32', zfData, Array.from(zfOut.dims));
 
-    this.extractHist(f, this.rawPx, this.rawPy, this.rawTw, this.rawTh, this.hist0, mask);
+    this.extractHist(f, this.rawPx, this.rawPy, this.rawTw, this.rawTh, this.hist0, mask, this.histC0);
     this.gallery = [
       {
         data: zfData,
@@ -591,6 +689,7 @@ export class NanoTracker {
 
     this.samplePatch(f, this.rawPx, this.rawPy, this.rawTw, this.rawTh, this.patchPrev);
     this.hasPatchPrev = true;
+    this.patchAnchor.set(this.patchPrev);
     this.updateLumaGrid(f);
     this.lumaGridPrev.set(this.lumaGridCurr);
     this.score = 1;
@@ -779,6 +878,7 @@ export class NanoTracker {
     return { hit: bestHit, viewIdx: bestViewIdx };
   }
 
+  /** Appearance agreement of a candidate with the remembered target (fine colour + luma histogram). */
   private histSimAt(f: TrackerFrame, cx: number, cy: number, bw: number, bh: number, viewIdx = 0): number {
     this.extractHist(f, cx, cy, Math.max(6, bw), Math.max(6, bh), this.histTmp);
     const h0 = bhattacharyya(this.histTmp, this.hist0);
@@ -788,15 +888,35 @@ export class NanoTracker {
     return h0;
   }
 
+  /** Coarse colour agreement — survives a smear (motion blur smears the target's colours across fine bins). */
+  private histSimCoarseAt(f: TrackerFrame, cx: number, cy: number, bw: number, bh: number): number {
+    this.extractHist(f, cx, cy, Math.max(6, bw), Math.max(6, bh), this.histTmp, null, this.histCTmp);
+    return bhattacharyya(this.histCTmp, this.histC0);
+  }
+
+  /** Structure agreement with the target as it looked on the first frame (0–1). Background never matches it. */
+  private anchorSimAt(f: TrackerFrame, cx: number, cy: number, bw: number, bh: number): number {
+    if (!f.rgba) return 0;
+    this.samplePatch(f, cx, cy, Math.max(8, bw), Math.max(8, bh), this.patchTemp);
+    return this.patchStats(this.patchAnchor, this.patchTemp).zncc;
+  }
+
   private isPlausibleLock(f: TrackerFrame, hit: DecodedHit, viewIdx: number): boolean {
     if (hit.score < 0.28) return false;
     const hSim = this.histSimAt(f, hit.x, hit.y, hit.w, hit.h, viewIdx);
     // Hard floor: zero appearance overlap (e.g. mean-padded border or wrong-color background) is never accepted
-    if (hSim < 0.14) return false;
-    // Reject flat-plateau background hallucinations or low-appearance distractors
-    if (hSim < 0.26 && hit.score < 0.96) return false;
-    if (hit.psr < 0.045 && hSim < 0.42 && hit.score < 0.90) return false;
-    return true;
+    if (hSim >= 0.14) {
+      // Reject flat-plateau background hallucinations or low-appearance distractors
+      if (hSim < 0.26 && hit.score < 0.96) return false;
+      if (hit.psr < 0.045 && hSim < 0.42 && hit.score < 0.90) return false;
+      // A jump away from where the target was must also look like the target, not like the scenery it jumped to.
+      if (Math.hypot(hit.x - this.rawPx, hit.y - this.rawPy) > Math.max(this.rawTw, this.rawTh) * 1.5 && this.anchorSimAt(f, hit.x, hit.y, hit.w, hit.h) < 0.25) return false;
+      return true;
+    }
+    // Blurred target: the fine colour bins have moved, so a lock is accepted on a clearly confident, unambiguous
+    // network response whose coarse colours and structure still agree. A blurred frame alone never lowers the bar
+    // for anything else.
+    return this.blur > 0.35 && hit.score >= 0.85 && hit.psr >= 0.3 && this.histSimCoarseAt(f, hit.x, hit.y, hit.w, hit.h) >= 0.6 && this.anchorSimAt(f, hit.x, hit.y, hit.w, hit.h) >= 0.15;
   }
 
   /** Evaluate dynamic 383×383 (2.25× area) crop using velocity-ordered 16×16 feature slices. */
@@ -996,6 +1116,10 @@ export class NanoTracker {
   }
 
   private acceptReacquire(f: TrackerFrame, hit: DecodedHit, viewIdx: number): boolean {
+    // A place where a re-acquired lock failed again is the same mistake repeating: demand more proof there.
+    const pen = this.ledger.penalty(hit.x, hit.y, this.frameNo);
+    if (pen >= 0.75) return false;
+    const need = pen * 0.2;
     const rw = Math.max(4, hit.w);
     const rh = Math.max(4, hit.h);
     const areaR = (rw * rh) / (this.w0 * this.h0);
@@ -1003,17 +1127,23 @@ export class NanoTracker {
     if (areaR < 0.30 || areaR > 3.2 || aspR < 0.45 || aspR > 2.2) return false;
 
     const bestHistSim = this.histSimAt(f, hit.x, hit.y, rw, rh, viewIdx);
+    // A re-acquisition is a lock on something that was not being tracked a moment ago: it must also look like the
+    // target in structure, otherwise the scenery it landed on would be adopted.
+    if (this.anchorSimAt(f, hit.x, hit.y, rw, rh) < 0.2) return false;
     const dist = Math.hypot(hit.x - this.lastGoodX, hit.y - this.lastGoodY);
     const localReach = Math.max(this.rawTw, this.rawTh) * 1.6;
-    if (dist <= localReach && hit.score >= 0.50 && bestHistSim >= 0.28) {
+    if (dist <= localReach && hit.score >= 0.5 + need && bestHistSim >= 0.28) {
       return true;
     }
 
-    if (hit.score >= 0.74 && hit.psr >= 0.14 && bestHistSim >= 0.34) return true;
-    if (hit.score >= 0.82 && hit.psr >= 0.22 && bestHistSim >= 0.24) return true;
+    if (hit.score >= 0.74 + need && hit.psr >= 0.14 && bestHistSim >= 0.34) return true;
+    if (hit.score >= 0.82 + need && hit.psr >= 0.22 && bestHistSim >= 0.24) return true;
+
+    // blurred target: only a clearly confident, unambiguous match whose coarse colours and structure still agree
+    if (this.blur > 0.35 && hit.score >= 0.85 && hit.psr >= 0.3 && this.histSimCoarseAt(f, hit.x, hit.y, rw, rh) >= 0.6 && this.anchorSimAt(f, hit.x, hit.y, rw, rh) >= 0.15) return true;
 
     // 2-frame consistency gate for moderate far matches
-    if (hit.score >= 0.55 && bestHistSim >= 0.32) {
+    if (hit.score >= 0.55 + need && bestHistSim >= 0.32) {
       if (this.reacqCand && this.frameNo - this.reacqCand.age <= 2) {
         const dCand = Math.hypot(hit.x - this.reacqCand.x, hit.y - this.reacqCand.y);
         if (dCand <= Math.max(this.rawTw, this.rawTh) * 0.9) {
@@ -1023,6 +1153,11 @@ export class NanoTracker {
       this.reacqCand = { x: hit.x, y: hit.y, w: rw, h: rh, score: hit.score, viewIdx, age: this.frameNo };
     }
     return false;
+  }
+
+  /** object tracker state the Strong tracker needs in order to decide when to consult it */
+  get isSearching(): boolean {
+    return this.searching > 0;
   }
 
   private result(state: 0 | 1, conf: number, lost: boolean): StepOut {
@@ -1037,6 +1172,7 @@ export class NanoTracker {
     this.frameNo++;
     this.mean(f);
     this.updateLumaGrid(f);
+    this.blur = this.blurAt(f);
 
     const sum = this.rawTw + this.rawTh;
     const sz = Math.max(12, Math.sqrt((this.rawTw + CONTEXT * sum) * (this.rawTh + CONTEXT * sum)));
@@ -1048,10 +1184,12 @@ export class NanoTracker {
 
     if (this.searching === 0) {
       // ── NORMAL TRACKING: Genuine NanoTrack every frame ──
-      const predX = Math.max(0, Math.min(f.w, this.rawPx + this.vx));
-      const predY = Math.max(0, Math.min(f.h, this.rawPy + this.vy));
+      // The search window is led by velocity plus acceleration so a fast or accelerating target is still inside it.
+      const predX = Math.max(0, Math.min(f.w, this.rawPx + this.vx + this.ax * 0.5));
+      const predY = Math.max(0, Math.min(f.h, this.rawPy + this.vy + this.ay * 0.5));
       const speed = Math.hypot(this.vx, this.vy);
-      const dynWin = speed > Math.max(this.rawTw, this.rawTh) * 0.2 ? 0.08 : 0.16;
+      const size0 = Math.max(this.rawTw, this.rawTh);
+      const dynWin = speed > size0 * 0.2 ? 0.08 : 0.16;
 
       const xf = await this.embed(this.crop(f, predX, predY, sx, INSTANCE, null, this.xCropBuf), INSTANCE);
       const res1 = await this.evalViewsOnFeature(xf, predX, predY, scaleZ, dynWin, true);
@@ -1059,10 +1197,15 @@ export class NanoTracker {
       matchedView = res1.viewIdx;
       const plausible1 = this.isPlausibleLock(f, r, matchedView);
 
-      // Immediate SAME-FRAME fast-motion / reversal escalation (383×383 dynamic 24×24 feature map = 2.25× area!)
-      if (!plausible1 || r.score < 0.42) {
-        const searchCx = Math.max(0, Math.min(f.w, this.rawPx + this.vx * 0.35));
-        const searchCy = Math.max(0, Math.min(f.h, this.rawPy + this.vy * 0.35));
+      // Immediate SAME-FRAME fast-motion / reversal escalation (383×383 dynamic 24×24 feature map = 2.25× area!).
+      // It costs a second backbone pass, so it is not repeated on consecutive frames unless the target is moving
+      // fast enough to have left the 255 window.
+      const canEscalate = this.frameNo - this.lastEscalate >= 2 || speed > size0 * 0.45;
+      if ((!plausible1 || r.score < 0.42) && canEscalate) {
+        this.lastEscalate = this.frameNo;
+        const lead = speed > size0 * 0.25 ? 1 : 0.35;
+        const searchCx = Math.max(0, Math.min(f.w, this.rawPx + this.vx * lead));
+        const searchCy = Math.max(0, Math.min(f.h, this.rawPy + this.vy * lead));
         const resDyn = await this.evaluateDynamicGrid(f, searchCx, searchCy, sz, scaleZ, this.vx, this.vy);
         if (this.isPlausibleLock(f, resDyn.hit, resDyn.viewIdx)) {
           const h1 = this.histSimAt(f, r.x, r.y, r.w, r.h, matchedView);
@@ -1089,6 +1232,12 @@ export class NanoTracker {
 
       // Final plausibility check before accepting normal track
       if (!this.isPlausibleLock(f, r, matchedView)) {
+        if (this.lastRelock && this.frameNo - this.lastRelock.frame <= 10) {
+          // A lock that is lost again within a few frames is the same mistake repeating: remember the spot.
+          this.relockFails = Math.min(6, this.relockFails + 1);
+          this.ledger.note(this.lastRelock.x, this.lastRelock.y, size0 * 0.6, this.frameNo, 150);
+        }
+        this.lastRelock = null;
         this.searching = 1;
         this.lastGoodX = this.rawPx;
         this.lastGoodY = this.rawPy;
@@ -1138,7 +1287,7 @@ export class NanoTracker {
           matchedView = resScan.viewIdx;
         } else {
           // 2) Full-frame appearance proposal (global color+luma+motion match across entire frame!)
-          const prop = this.findGlobalAppearanceProposal(f);
+          const prop = this.searching % 2 === 0 ? this.findGlobalAppearanceProposal(f) : null;
           if (prop && Math.hypot(prop.x - scanX, prop.y - scanY) > sx * 0.25) {
             const xfProp = await this.embed(this.crop(f, prop.x, prop.y, sx, INSTANCE, null, this.xCropBuf), INSTANCE);
             const resProp = await this.evalViewsOnFeature(xfProp, prop.x, prop.y, scaleZ, 0.0, true);
@@ -1165,6 +1314,7 @@ export class NanoTracker {
     this.score = r.score;
     this.activeViewIdx = matchedView;
     this.gallery[matchedView].lastUsed = this.frameNo;
+    if (wasSearching) this.lastRelock = { x: r.x, y: r.y, frame: this.frameNo };
 
     // Apply calibrated initial zero-shift bias cancellation only on slot 0 near initial scale
     const scaleToInit = Math.hypot(r.w, r.h) / Math.max(1, Math.hypot(this.w0, this.h0));
@@ -1177,7 +1327,9 @@ export class NanoTracker {
     const cnnY = Math.max(0, Math.min(f.h, r.y - this.biasY * biasAtten));
 
     const stepDist = Math.hypot(cnnX - this.rawPx, cnnY - this.rawPy);
-    const [nx, ny] = !wasSearching && r.score >= 0.34
+    // Under motion blur the pixel-level lock is meaningless (the patch has no stable detail), so the network's
+    // own estimate is used and the search window keeps leading with the measured velocity.
+    const [nx, ny] = !wasSearching && r.score >= 0.34 && this.blur < 0.45
       ? this.refineZeroDrift(f, cnnX, cnnY, stepDist)
       : [cnnX, cnnY];
 
@@ -1192,6 +1344,8 @@ export class NanoTracker {
     if (!wasSearching) {
       const dx = nx - this.rawPx;
       const dy = ny - this.rawPy;
+      const pvx = this.vx;
+      const pvy = this.vy;
       if (dx === 0 && dy === 0) {
         this.vx = 0;
         this.vy = 0;
@@ -1202,9 +1356,14 @@ export class NanoTracker {
         this.vx = this.vx * (1 - alpha) + dx * alpha;
         this.vy = this.vy * (1 - alpha) + dy * alpha;
       }
+      const lim = Math.max(this.rawTw, this.rawTh) * 0.5;
+      this.ax = Math.max(-lim, Math.min(lim, this.ax * 0.5 + (dx - pvx) * 0.5));
+      this.ay = Math.max(-lim, Math.min(lim, this.ay * 0.5 + (dy - pvy) * 0.5));
     } else {
       this.vx = 0;
       this.vy = 0;
+      this.ax = 0;
+      this.ay = 0;
       this.fx.reset(nx);
       this.fy.reset(ny);
       this.fw.reset(nw);
@@ -1232,7 +1391,7 @@ export class NanoTracker {
     this.samplePatch(f, this.rawPx, this.rawPy, this.rawTw, this.rawTh, this.patchPrev);
     this.hasPatchPrev = true;
 
-    if (!wasSearching && this.frameNo % 4 === 0) {
+    if (!wasSearching && this.frameNo % 4 === 0 && this.blur < 0.35) {
       await this.maybeAddGalleryView(f, r);
     }
 

@@ -28,6 +28,7 @@ export const DEFAULT_SETTINGS: TrackSettings = {
   edgeSensitivity: 55,
   edgeDots: 32,
   edgePreview: true,
+  strongTracker: true,
 };
 
 const uid = () => 'trk_' + Math.random().toString(36).slice(2, 10);

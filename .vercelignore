@@ -12,3 +12,4 @@ public/mediapipe
 *.tflite
 *.task
 
+.test-out
