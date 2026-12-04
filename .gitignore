@@ -23,3 +23,12 @@ dist-ssr
 *.sln
 *.sw?
 .vite-source-tags.js
+
+# generated / restored by scripts/setup-assets.mjs before every build
+public/ort
+public/mediapipe
+*.wasm
+*.tflite
+*.task
+.test-out
+vercel
