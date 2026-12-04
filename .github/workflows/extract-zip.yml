@@ -23,7 +23,7 @@ jobs:
       - name: Extract ZIP into the repository root
         run: |
           set -euo pipefail
-          ZIP_FILE="agon-agent_2-fd640274.zip"
+          ZIP_FILE="agon-agent_1-8cc1172b.zip"
           test -f "$ZIP_FILE" || {
             echo "Archive not found: $ZIP_FILE" >&2
             exit 1
