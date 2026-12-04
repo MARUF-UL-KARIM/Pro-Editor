@@ -45,27 +45,29 @@ function drawVideoFrame(ctx: CanvasRenderingContext2D, vf: VideoFrame, w: number
   ctx.restore();
 }
 
-/**
- * Directly resample + color-convert a WebCodecs VideoFrame (`I420`, `I420A`, `NV12`, `RGBA`, `RGBX`, `BGRA`, `BGRX`)
- * into a fresh `(w, h)` RGBA `ImageData` buffer in pure CPU RAM — bypassing GPU 2D Canvas `getImageData` stalls.
- * Uses 4-tap footprint averaging when downscaling so edge gradients remain crisp and anti-aliased.
- */
-function sampleToImageData(
-  raw: Uint8Array,
-  layouts: PlaneLayout[],
-  fmt: string,
-  vw: number,
-  vh: number,
-  vx: number,
-  vy: number,
-  rot: number,
-  flip: boolean,
-  matrix: string | null | undefined,
-  fullRange: boolean,
-  w: number,
-  h: number,
-): ImageData {
-  const dst = new Uint8ClampedArray(w * h * 4);
+const sampleLutCache = {
+  key: '',
+  xCoords0: new Int32Array(0),
+  xCoords1: new Int32Array(0),
+  yCoords0: new Int32Array(0),
+  yCoords1: new Int32Array(0),
+};
+
+function getSampleCoords(vw: number, vh: number, vx: number, vy: number, rot: number, flip: boolean, w: number, h: number) {
+  const key = `${vw},${vh},${vx},${vy},${rot},${flip ? 1 : 0},${w},${h}`;
+  if (sampleLutCache.key === key) return sampleLutCache;
+  if (sampleLutCache.xCoords0.length < w) {
+    sampleLutCache.xCoords0 = new Int32Array(w);
+    sampleLutCache.xCoords1 = new Int32Array(w);
+  }
+  if (sampleLutCache.yCoords0.length < h) {
+    sampleLutCache.yCoords0 = new Int32Array(h);
+    sampleLutCache.yCoords1 = new Int32Array(h);
+  }
+  const xCoords0 = sampleLutCache.xCoords0;
+  const xCoords1 = sampleLutCache.xCoords1;
+  const yCoords0 = sampleLutCache.yCoords0;
+  const yCoords1 = sampleLutCache.yCoords1;
   const swapXY = rot === 90 || rot === 270;
   const rotW = swapXY ? vh : vw;
   const rotH = swapXY ? vw : vh;
@@ -73,12 +75,6 @@ function sampleToImageData(
   const stepY = rotH / h;
   const maxX = vx + vw - 1;
   const maxY = vy + vh - 1;
-
-  // Map normalized output (ox, oy) axes into source pixel axes + half-texel tap offsets for box anti-aliasing
-  const xCoords0 = new Int32Array(w);
-  const xCoords1 = new Int32Array(w);
-  const yCoords0 = new Int32Array(h);
-  const yCoords1 = new Int32Array(h);
   const dX = stepX > 1.35 ? stepX * 0.25 : 0;
   const dY = stepY > 1.35 ? stepY * 0.25 : 0;
 
@@ -103,7 +99,6 @@ function sampleToImageData(
       yCoords1[oy] = b < vy ? vy : b > maxY ? maxY : b;
     }
   } else {
-    // When rotated 90/270, target X maps to source Y and target Y maps to source X
     for (let ox = 0; ox < w; ox++) {
       let rx = ((ox + 0.5) * rotW) / w;
       if (flip) rx = rotW - rx;
@@ -124,6 +119,33 @@ function sampleToImageData(
       yCoords1[oy] = b < vx ? vx : b > maxX ? maxX : b;
     }
   }
+  sampleLutCache.key = key;
+  return sampleLutCache;
+}
+
+/**
+ * Directly resample + color-convert a WebCodecs VideoFrame (`I420`, `I420A`, `NV12`, `RGBA`, `RGBX`, `BGRA`, `BGRX`)
+ * into a fresh `(w, h)` RGBA `ImageData` buffer in pure CPU RAM — bypassing GPU 2D Canvas `getImageData` stalls.
+ * Uses 4-tap footprint averaging when downscaling so edge gradients remain crisp and anti-aliased.
+ */
+function sampleToImageData(
+  raw: Uint8Array,
+  layouts: PlaneLayout[],
+  fmt: string,
+  vw: number,
+  vh: number,
+  vx: number,
+  vy: number,
+  rot: number,
+  flip: boolean,
+  matrix: string | null | undefined,
+  fullRange: boolean,
+  w: number,
+  h: number,
+): ImageData {
+  const dst = new Uint8ClampedArray(w * h * 4);
+  const swapXY = rot === 90 || rot === 270;
+  const { xCoords0, xCoords1, yCoords0, yCoords1 } = getSampleCoords(vw, vh, vx, vy, rot, flip, w, h);
 
   if (fmt === 'RGBA' || fmt === 'RGBX' || fmt === 'BGRA' || fmt === 'BGRX') {
     const off0 = layouts[0].offset;

@@ -48,6 +48,8 @@ const bg = (() => {
   return b;
 })();
 
+import { PointTracker } from '../src/lib/tracking/pointTracker';
+
 interface Pose {
   x: number;
   y: number;
@@ -57,12 +59,42 @@ interface Pose {
   /** the target is behind something */
   hidden?: boolean;
   scale?: number;
+  angle?: number;
+  /** simulated camera offset in px */
+  camX?: number;
+  camY?: number;
 }
 
-/** Draw the target at (x, y) with optional motion blur / occlusion. */
+/** Draw the target at (x, y) with optional camera shake, motion blur, rotation, scale, or occlusion. */
 function render(pose: Pose): Uint8ClampedArray {
-  const out = new Uint8ClampedArray(bg);
+  const out = new Uint8ClampedArray(W * H * 4);
+  const cxBg = Math.round(pose.camX ?? 0);
+  const cyBg = Math.round(pose.camY ?? 0);
+  if (cxBg === 0 && cyBg === 0) {
+    out.set(bg);
+  } else {
+    for (let y = 0; y < H; y++) {
+      let sy = (y - cyBg) % (H * 2 - 2);
+      if (sy < 0) sy += H * 2 - 2;
+      if (sy >= H) sy = H * 2 - 2 - sy;
+      const dstRow = y * W;
+      const srcRow = sy * W;
+      for (let x = 0; x < W; x++) {
+        let sx = (x - cxBg) % (W * 2 - 2);
+        if (sx < 0) sx += W * 2 - 2;
+        if (sx >= W) sx = W * 2 - 2 - sx;
+        const dp = (dstRow + x) << 2;
+        const sp = (srcRow + sx) << 2;
+        out[dp] = bg[sp];
+        out[dp + 1] = bg[sp + 1];
+        out[dp + 2] = bg[sp + 2];
+        out[dp + 3] = 255;
+      }
+    }
+  }
+
   const r = 22 * (pose.scale ?? 1);
+  const rot = pose.angle ?? 0;
   const taps = Math.max(1, Math.min(12, Math.round(Math.hypot(pose.bx ?? 0, pose.by ?? 0))));
   for (let t = 0; t < taps; t++) {
     const u = taps === 1 ? 0 : t / (taps - 1) - 0.5;
@@ -75,10 +107,10 @@ function render(pose: Pose): Uint8ClampedArray {
         const dy = y - cy;
         const d = Math.hypot(dx, dy);
         if (d > r) continue;
-        const ang = Math.atan2(dy, dx);
+        const ang = Math.atan2(dy, dx) - rot;
         const ring = d > r * 0.78;
         const core = d < r * 0.3;
-        const stripe = Math.floor(((ang + Math.PI) / (2 * Math.PI)) * 8) % 2 === 0;
+        const stripe = (((Math.floor(((ang + Math.PI) / (2 * Math.PI)) * 8) % 2) + 2) % 2) === 0;
         let R = ring ? 240 : core ? 250 : stripe ? 255 : 60;
         let G = ring ? 236 : core ? 250 : stripe ? 106 : 40;
         let B = ring ? 220 : core ? 245 : stripe ? 61 : 30;
@@ -191,6 +223,46 @@ const fastBlurred: Pose[] = Array.from({ length: 80 }, (_, i) => {
   return { x, y, bx: x - px, by: y - py };
 });
 
+/** Violent handheld camera shake with sudden +/-26px reversals + mild blur */
+const shakyCam: Pose[] = Array.from({ length: 90 }, (_, i) => {
+  const camX = i === 0 ? 0 : Math.sin(i * 1.9) * 26 + Math.cos(i * 0.7) * 12;
+  const camY = i === 0 ? 0 : Math.cos(i * 2.15) * 18 + Math.sin(i * 0.9) * 8;
+  const pCamX = i <= 1 ? 0 : Math.sin((i - 1) * 1.9) * 26 + Math.cos((i - 1) * 0.7) * 12;
+  const pCamY = i <= 1 ? 0 : Math.cos((i - 1) * 2.15) * 18 + Math.sin((i - 1) * 0.9) * 8;
+  const wx = 160 + Math.sin(i / 10) * 45;
+  const wy = 120 + Math.cos(i / 12) * 25;
+  const pwx = i === 0 ? wx : 160 + Math.sin((i - 1) / 10) * 45;
+  const pwy = i === 0 ? wy : 120 + Math.cos((i - 1) / 12) * 25;
+  const x = wx + camX;
+  const y = wy + camY;
+  const bx = i === 0 ? 0 : (wx + camX - (pwx + pCamX)) * 0.45;
+  const by = i === 0 ? 0 : (wy + camY - (pwy + pCamY)) * 0.45;
+  return { x, y, camX, camY, bx, by };
+});
+
+/** Simultaneous violent camera shake AND fast smeared target motion */
+const shakyFast: Pose[] = Array.from({ length: 80 }, (_, i) => {
+  const camX = i === 0 ? 0 : Math.sin(i * 2.05) * 22;
+  const camY = i === 0 ? 0 : Math.cos(i * 2.3) * 16;
+  const pCamX = i <= 1 ? 0 : Math.sin((i - 1) * 2.05) * 22;
+  const pCamY = i <= 1 ? 0 : Math.cos((i - 1) * 2.3) * 16;
+  const wx = 160 + Math.sin(i / 4.2) * 75;
+  const wy = 120 + Math.cos(i / 5.0) * 42;
+  const pwx = i === 0 ? wx : 160 + Math.sin((i - 1) / 4.2) * 75;
+  const pwy = i === 0 ? wy : 120 + Math.cos((i - 1) / 5.0) * 42;
+  const x = wx + camX;
+  const y = wy + camY;
+  return { x, y, camX, camY, bx: i === 0 ? 0 : (wx + camX - (pwx + pCamX)) * 0.7, by: i === 0 ? 0 : (wy + camY - (pwy + pCamY)) * 0.7 };
+});
+
+/** Rotating + scaling + fast translating target */
+const rotateScale: Pose[] = Array.from({ length: 80 }, (_, i) => ({
+  x: 160 + Math.sin(i / 6) * 70,
+  y: 120 + Math.cos(i / 7.5) * 42,
+  scale: 0.75 + 0.45 * (0.5 + 0.5 * Math.sin(i / 14)),
+  angle: i * 0.08,
+}));
+
 async function loadOrt(): Promise<{ ort: OrtLike; backbone: OrtSession; head: OrtSession } | null> {
   try {
     const ort = await import('onnxruntime-node');
@@ -205,17 +277,34 @@ async function loadOrt(): Promise<{ ort: OrtLike; backbone: OrtSession; head: Or
 }
 
 const edgeOpts = { model: 'similarity' as const, followSize: true, sensitivity: 55, maxDots: 32, mask: 'none' as const };
+const flowOpts = { kind: 'flow' as const, model: 'similarity' as const, shape: 'circle' as const, followSize: true, followRotation: true, cornerPin: false, advanced: true, mask: 'none' as const };
+const featOpts = { kind: 'features' as const, model: 'similarity' as const, shape: 'circle' as const, followSize: true, followRotation: true, cornerPin: false, advanced: true, mask: 'none' as const };
 
 async function main() {
-  console.log(`\n== Edge Track, Strong tracker OFF (existing behaviour) ==`);
+  console.log(`\n== Normal Flow (advanced) ==`);
+  await run('smooth', () => new PointTracker(flowOpts), smooth, Q(smooth[0]), 0, 0);
+  await run('shaky handheld camera', () => new PointTracker(flowOpts), shakyCam, Q(shakyCam[0]), 0, 0);
+  await run('shaky + fast blurred object', () => new PointTracker(flowOpts), shakyFast, Q(shakyFast[0]), 0, 0);
+  await run('rotate + scale + translate', () => new PointTracker(flowOpts), rotateScale, Q(rotateScale[0]), 0, 0);
+
+  console.log(`\n== Normal Features (constellation) ==`);
+  await run('shaky handheld camera', () => new PointTracker(featOpts), shakyCam, Q(shakyCam[0]), 0, 0);
+  await run('rotate + scale + translate', () => new PointTracker(featOpts), rotateScale, Q(rotateScale[0]), 0, 0);
+
+  console.log(`\n== Edge Track, Strong tracker OFF ==`);
   await run('smooth', () => new EdgeTracker(edgeOpts), smooth, Q(smooth[0]), 0, 0);
   await run('fast + blur (crisp start)', () => new EdgeTracker(edgeOpts), fastBlurredCrisp, Q(fastBlurredCrisp[0]), 0, 0);
+  await run('shaky handheld camera', () => new EdgeTracker(edgeOpts), shakyCam, Q(shakyCam[0]), 0, 0);
+  await run('shaky + fast blurred object', () => new EdgeTracker(edgeOpts), shakyFast, Q(shakyFast[0]), 0, 0);
+  await run('rotate + scale + translate', () => new EdgeTracker(edgeOpts), rotateScale, Q(rotateScale[0]), 0, 0);
   await run('leaves the picture and returns', () => new EdgeTracker(edgeOpts), leaveAndReturn, Q(leaveAndReturn[0]), 62, 82);
   await run('goes behind something', () => new EdgeTracker(edgeOpts), occluded, Q(occluded[0]), 45, 62);
 
   console.log(`\n== Edge Track, Strong tracker ON (colour + depth + edge dots) ==`);
   await run('smooth', () => new StrongEdgeTracker({ ...edgeOpts, nano: null }), smooth, Q(smooth[0]), 0, 0);
   await run('fast + blur (crisp start)', () => new StrongEdgeTracker({ ...edgeOpts, nano: null }), fastBlurredCrisp, Q(fastBlurredCrisp[0]), 0, 0);
+  await run('shaky handheld camera', () => new StrongEdgeTracker({ ...edgeOpts, nano: null }), shakyCam, Q(shakyCam[0]), 0, 0);
+  await run('shaky + fast blurred object', () => new StrongEdgeTracker({ ...edgeOpts, nano: null }), shakyFast, Q(shakyFast[0]), 0, 0);
   await run('leaves the picture and returns', () => new StrongEdgeTracker({ ...edgeOpts, nano: null }), leaveAndReturn, Q(leaveAndReturn[0]), 62, 82);
   await run('goes behind something', () => new StrongEdgeTracker({ ...edgeOpts, nano: null }), occluded, Q(occluded[0]), 45, 62);
 
@@ -226,12 +315,16 @@ async function main() {
     await run('smooth', nano, smooth, Q(smooth[0]), 0, 0);
     await run('fast motion + motion blur', nano, fastBlurred, Q(fastBlurred[0]), 0, 0);
     await run('fast + blur (crisp start)', nano, fastBlurredCrisp, Q(fastBlurredCrisp[0]), 0, 0);
+    await run('shaky handheld camera', nano, shakyCam, Q(shakyCam[0]), 0, 0);
+    await run('shaky + fast blurred object', nano, shakyFast, Q(shakyFast[0]), 0, 0);
     await run('leaves the picture and returns', nano, leaveAndReturn, Q(leaveAndReturn[0]), 62, 82);
 
     console.log(`\n== Edge Track, Strong tracker ON (colour + depth + edge dots + object tracker) ==`);
     await run('smooth', () => new StrongEdgeTracker({ ...edgeOpts, nano: nano() }), smooth, Q(smooth[0]), 0, 0);
     await run('fast motion + motion blur', () => new StrongEdgeTracker({ ...edgeOpts, nano: nano() }), fastBlurred, Q(fastBlurred[0]), 0, 0);
     await run('fast + blur (crisp start)', () => new StrongEdgeTracker({ ...edgeOpts, nano: nano() }), fastBlurredCrisp, Q(fastBlurredCrisp[0]), 0, 0);
+    await run('shaky handheld camera', () => new StrongEdgeTracker({ ...edgeOpts, nano: nano() }), shakyCam, Q(shakyCam[0]), 0, 0);
+    await run('shaky + fast blurred object', () => new StrongEdgeTracker({ ...edgeOpts, nano: nano() }), shakyFast, Q(shakyFast[0]), 0, 0);
     await run('leaves the picture and returns', () => new StrongEdgeTracker({ ...edgeOpts, nano: nano() }), leaveAndReturn, Q(leaveAndReturn[0]), 62, 82);
     await run('goes behind something', () => new StrongEdgeTracker({ ...edgeOpts, nano: nano() }), occluded, Q(occluded[0]), 45, 62);
   }

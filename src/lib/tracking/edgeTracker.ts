@@ -55,6 +55,7 @@ import {
   type LKParams,
   type Pyramid,
 } from './vision';
+import { blurTemplateAlongMotion, CameraShakeEstimator, type ShakeEstimate } from './shake';
 
 export interface EdgeDetectOptions {
   maxDots: number;
@@ -125,6 +126,22 @@ export function grayFromRGBACrop(
   return grayFromRGBACropInto(rgba, fullW, ox, oy, cw, ch, new Float32Array(cw * ch));
 }
 
+let eSmooth = new Float32Array(0);
+let eRgRaw = new Float32Array(0);
+let eByRaw = new Float32Array(0);
+let eRgBuf = new Float32Array(0);
+let eByBuf = new Float32Array(0);
+let eGx = new Float32Array(0);
+let eGy = new Float32Array(0);
+let eMag = new Float32Array(0);
+let eInC = new Uint8Array(0);
+let eR2 = new Float32Array(0);
+let eNms = new Float32Array(0);
+let eState = new Uint8Array(0);
+let eQueue = new Int32Array(0);
+const eHist = new Int32Array(64);
+let eAllEdges = new Int32Array(0);
+
 /**
  * Detect edges strictly inside the tracking circle using a fast chroma-aware Canny pipeline
  * (3×3 Gaussian → Scharr luma+chroma gradients → gradient-normal NMS → adaptive hysteresis + soft fallback)
@@ -173,10 +190,13 @@ export function detectEdgesInCircle(
   const bh = y1 - y0 + 1;
   if (bw < 5 || bh < 5) return empty;
 
+
   // 1. Fast 3×3 Gaussian smoothing inside ROI (+1px border so gradients stay clean)
   const sw = bw + 2;
   const sh = bh + 2;
-  const smooth = new Float32Array(sw * sh);
+  const sLen = sw * sh;
+  if (eSmooth.length < sLen) eSmooth = new Float32Array(sLen);
+  const smooth = eSmooth.subarray(0, sLen);
   for (let ly = 0; ly < sh; ly++) {
     const gy = y0 - 1 + ly;
     const r0 = (gy - 1) * w;
@@ -208,8 +228,14 @@ export function detectEdgesInCircle(
     const rw = opts.rgbaW!;
     const ox = opts.cropOx ?? 0;
     const oy = opts.cropOy ?? 0;
-    const rgRaw = new Float32Array(sw * sh);
-    const byRaw = new Float32Array(sw * sh);
+    if (eRgRaw.length < sLen) {
+      eRgRaw = new Float32Array(sLen);
+      eByRaw = new Float32Array(sLen);
+      eRgBuf = new Float32Array(sLen);
+      eByBuf = new Float32Array(sLen);
+    }
+    const rgRaw = eRgRaw.subarray(0, sLen);
+    const byRaw = eByRaw.subarray(0, sLen);
     for (let ly = 0; ly < sh; ly++) {
       const srcRow = (oy + y0 - 1 + ly) * rw + ox + x0 - 1;
       const dst = ly * sw;
@@ -222,8 +248,10 @@ export function detectEdgesInCircle(
         byRaw[dst + lx] = (2 * b - r - g) * 0.25;
       }
     }
-    rgBuf = new Float32Array(rgRaw);
-    byBuf = new Float32Array(byRaw);
+    rgBuf = eRgBuf.subarray(0, sLen);
+    byBuf = eByBuf.subarray(0, sLen);
+    rgBuf.set(rgRaw);
+    byBuf.set(byRaw);
     for (let ly = 1; ly < sh - 1; ly++) {
       const r0 = (ly - 1) * sw;
       const r1 = ly * sw;
@@ -243,11 +271,23 @@ export function detectEdgesInCircle(
 
   // 2. Scharr 3×3 gradients + chroma fusion inside the circle
   const nPix = bw * bh;
-  const gxBuf = new Float32Array(nPix);
-  const gyBuf = new Float32Array(nPix);
-  const magBuf = new Float32Array(nPix);
-  const inCircle = new Uint8Array(nPix);
-  const r2Buf = new Float32Array(nPix);
+  if (eGx.length < nPix) {
+    eGx = new Float32Array(nPix);
+    eGy = new Float32Array(nPix);
+    eMag = new Float32Array(nPix);
+    eInC = new Uint8Array(nPix);
+    eR2 = new Float32Array(nPix);
+    eNms = new Float32Array(nPix);
+    eState = new Uint8Array(nPix);
+    eQueue = new Int32Array(nPix);
+    eAllEdges = new Int32Array(nPix * 2);
+  }
+  const gxBuf = eGx.subarray(0, nPix);
+  const gyBuf = eGy.subarray(0, nPix);
+  const magBuf = eMag.subarray(0, nPix);
+  const inCircle = eInC.subarray(0, nPix);
+  const r2Buf = eR2.subarray(0, nPix);
+  inCircle.fill(0);
 
   const shrink = opts.shrink ?? 0.06;
   const invShrink = shrink > 0 && shrink < 0.45 ? 1 / (1 - shrink) : 1;
@@ -311,10 +351,12 @@ export function detectEdgesInCircle(
   }
 
   // 3. Continuous bilinear-interpolated Canny Non-Maximum Suppression along exact gradient normals (smooth 1px curves)
-  const nms = new Float32Array(nPix);
+  const nms = eNms.subarray(0, nPix);
+  nms.fill(0);
   const HIST_BINS = 64;
   const HIST_MAX = 48;
-  const hist = new Int32Array(HIST_BINS);
+  const hist = eHist;
+  hist.fill(0);
   let maxMag = 0;
   let sumMag = 0;
   let nzCount = 0;
@@ -381,8 +423,9 @@ export function detectEdgesInCircle(
   const lowThr = Math.max(0.95, highThr * 0.4);
 
   // 0 = none, 1 = weak, 2 = strong edge
-  const edgeState = new Uint8Array(nPix);
-  const queue = new Int32Array(nPix);
+  const edgeState = eState.subarray(0, nPix);
+  edgeState.fill(0);
+  const queue = eQueue.subarray(0, nPix);
   let qHead = 0;
   let qTail = 0;
 
@@ -434,7 +477,8 @@ export function detectEdgesInCircle(
   }
 
   // Collect all strong edge pixels + score each candidate for dot placement
-  const allEdges: number[] = [];
+  let edgeCount = 0;
+  const allEdges = eAllEdges;
   const sectors: { idx: number; x: number; y: number; score: number; mag: number; cornerBoost: number }[][] = [[], [], [], [], [], [], [], []];
 
   for (let ly = 1; ly < bh - 1; ly++) {
@@ -444,7 +488,9 @@ export function detectEdgesInCircle(
       const idx = row + lx;
       if (edgeState[idx] !== 2) continue;
       const px = x0 + lx;
-      allEdges.push(px, py);
+      allEdges[edgeCount * 2] = px;
+      allEdges[edgeCount * 2 + 1] = py;
+      edgeCount++;
 
       // Slight inward margin for tracking dots so LK patches stay on the target
       if (inCircle[idx] !== 2) continue;
@@ -482,7 +528,6 @@ export function detectEdgesInCircle(
     }
   }
 
-  const edgeCount = allEdges.length >> 1;
   if (edgeCount === 0) return empty;
 
   let edgePixels = new Float32Array(0);
@@ -663,8 +708,19 @@ export class EdgeTracker {
   /** Smoothed collective velocity (px/frame) for warm-starting LK */
   private vx = 0;
   private vy = 0;
+  /** World-relative velocity & acceleration (camera shake separated cleanly) */
+  private relVx = 0;
+  private relVy = 0;
+  private relAx = 0;
+  private relAy = 0;
+  private searchCamX = 0;
+  private searchCamY = 0;
+  private shake = new CameraShakeEstimator();
+  private lastCam: ShakeEstimate = { dx: 0, dy: 0, conf: 0 };
   private tplInit: Float32Array | null = null;
   private tplRecent: Float32Array | null = null;
+  private tplBlurTmp = new Float32Array(TPL_SIZE * TPL_SIZE);
+  private lastNccScore = 1;
   private searching = 0;
   private unlike = 0;
   private frameNo = 0;
@@ -677,11 +733,11 @@ export class EdgeTracker {
   private rawCx = 0;
   private rawCy = 0;
   private lastRawTh = 0;
-  private fCx = new OneEuro(2.6, 0.34, 8.0);
-  private fCy = new OneEuro(2.6, 0.34, 8.0);
-  private fLogS = new OneEuro(1.8, 0.08, 5.0);
-  private fTh = new OneEuro(2.0, 0.1, 5.0);
-  private fQuad = Array.from({ length: 8 }, () => new OneEuro(2.6, 0.34, 8.0));
+  private fCx = new OneEuro(3.4, 0.55, 10.0);
+  private fCy = new OneEuro(3.4, 0.55, 10.0);
+  private fLogS = new OneEuro(2.0, 0.12, 6.0);
+  private fTh = new OneEuro(2.2, 0.14, 6.0);
+  private fQuad = Array.from({ length: 8 }, () => new OneEuro(3.4, 0.55, 10.0));
   private sCap = 0;
   private sSrcLocal = new Float32Array(0);
   private sGuessLocal = new Float32Array(0);
@@ -777,6 +833,20 @@ export class EdgeTracker {
   hint(vx: number, vy: number) {
     this.vx = vx;
     this.vy = vy;
+    this.relVx = vx - this.lastCam.dx;
+    this.relVy = vy - this.lastCam.dy;
+  }
+
+  get lastNcc(): number {
+    return this.lastNccScore;
+  }
+
+  get lastCamShift(): ShakeEstimate {
+    return this.lastCam;
+  }
+
+  get lastDepth(): DepthField | null {
+    return this.depthField;
   }
 
   /** Initial edge dots in frame pixel coords [x, y, status, ...] for immediate frame-0 feedback. */
@@ -824,7 +894,7 @@ export class EdgeTracker {
           for (let y = 0; y < ch; y++) out.set(f.gray.subarray((oy + y) * f.w + ox, (oy + y) * f.w + ox + cw), y * cw);
           return out;
         })();
-    const levels = qSize > 110 ? 4 : qSize > 56 ? 3 : 2;
+    const levels = Math.min(4, Math.max(2, Math.floor(Math.log2(Math.min(cw, ch) / 14))));
     return { ox, oy, w: cw, h: ch, pyr: buildPyramid(gray, cw, ch, levels) };
   }
 
@@ -965,9 +1035,18 @@ export class EdgeTracker {
     this.n = 0;
     this.vx = 0;
     this.vy = 0;
+    this.relVx = 0;
+    this.relVy = 0;
+    this.relAx = 0;
+    this.relAy = 0;
+    this.searchCamX = 0;
+    this.searchCamY = 0;
+    this.lastCam = { dx: 0, dy: 0, conf: 0 };
+    this.lastNccScore = 1;
     this.searching = 0;
     this.unlike = 0;
     this.frameNo = 0;
+    if (!keepTemplates) this.shake.reset(f);
 
     const cx = quadCx(this.roi);
     const cy = quadCy(this.roi);
@@ -982,8 +1061,14 @@ export class EdgeTracker {
     if (this.n < 2) return 'low-detail';
 
     const t = this.extractCropPatch(crop, this.roi);
-    if (!keepTemplates || !this.tplInit) this.tplInit = t.std > 1.2 ? t.patch.slice() : null;
-    this.tplRecent = t.std > 1.2 ? t.patch.slice() : null;
+    if (!keepTemplates || !this.tplInit) {
+      this.tplInit = t.std > 1.2 ? t.patch.slice() : null;
+      this.tplRecent = this.tplInit ? this.tplInit.slice() : null;
+    } else {
+      // Never overwrite tplRecent with a clipped border / occluded re-init patch
+      const matchInit = t.std > 1.2 ? correlate(t.patch, this.tplInit) : -1;
+      this.tplRecent = matchInit >= 0.48 ? t.patch.slice() : this.tplInit.slice();
+    }
     this.prevCrop = crop;
     return null;
   }
@@ -1009,9 +1094,15 @@ export class EdgeTracker {
     const inlierSet = this.sInlierSet;
     let nUse = 0;
 
-    const predDx = shift ? shift[0] : this.vx;
-    const predDy = shift ? shift[1] : this.vy;
-    const useMatPred = !shift && this.searching === 0 && this.frameNo > 1;
+    const predDx = shift ? shift[0] : this.lastCam.dx + this.relVx + 0.5 * this.relAx;
+    const predDy = shift ? shift[1] : this.lastCam.dy + this.relVy + 0.5 * this.relAy;
+    const useMatPred = !shift && this.searching === 0 && this.frameNo > 1 && this.lastCam.conf < 0.35 && Math.hypot(this.lastCam.dx, this.lastCam.dy) < 2.5;
+    const rx0 = quadCx(this.motion);
+    const ry0 = quadCy(this.motion);
+    const matShiftX = useMatPred ? applyX(this.predStep, rx0, ry0) - rx0 : 0;
+    const matShiftY = useMatPred ? applyY(this.predStep, rx0, ry0) - ry0 : 0;
+    const txAdj = predDx - matShiftX;
+    const tyAdj = predDy - matShiftY;
 
     for (let i = 0; i < n; i++) {
       const gx = this.pts[i * 2];
@@ -1019,15 +1110,16 @@ export class EdgeTracker {
       srcLocal[i * 2] = gx - A.ox;
       srcLocal[i * 2 + 1] = gy - A.oy;
       if (useMatPred) {
-        guessLocal[i * 2] = applyX(this.predStep, gx, gy) - B.ox;
-        guessLocal[i * 2 + 1] = applyY(this.predStep, gx, gy) - B.oy;
+        guessLocal[i * 2] = applyX(this.predStep, gx, gy) + txAdj - B.ox;
+        guessLocal[i * 2 + 1] = applyY(this.predStep, gx, gy) + tyAdj - B.oy;
       } else {
         guessLocal[i * 2] = gx + predDx - B.ox;
         guessLocal[i * 2 + 1] = gy + predDy - B.oy;
       }
     }
 
-    const loose = this.searching > 0 ? 1.9 : 1;
+    const fastShake = Math.hypot(this.lastCam.dx, this.lastCam.dy) > 5 || Math.hypot(predDx, predDy) > 10;
+    const loose = this.searching > 0 ? 1.9 : fastShake ? 1.65 : 1;
     if (n > 0) {
       trackLK(A.pyr, B.pyr, srcLocal, n, fwdLocal, st, err, this.lk, guessLocal);
       trackLK(B.pyr, A.pyr, fwdLocal, n, backLocal, st2, err2, this.lk, srcLocal);
@@ -1261,8 +1353,19 @@ export class EdgeTracker {
         this.roi[i * 2 + 1] = smRoiCy + dy * rs;
       }
 
-      this.vx = this.vx * 0.4 + (rawCx - prevRawCx) * 0.6;
-      this.vy = this.vy * 0.4 + (rawCy - prevRawCy) * 0.6;
+      this.vx = this.vx * 0.35 + (rawCx - prevRawCx) * 0.65;
+      this.vy = this.vy * 0.35 + (rawCy - prevRawCy) * 0.65;
+      const obsRelX = rawCx - prevRawCx - this.lastCam.dx;
+      const obsRelY = rawCy - prevRawCy - this.lastCam.dy;
+      const prevRelVx = this.relVx;
+      const prevRelVy = this.relVy;
+      const jumpRel = Math.hypot(obsRelX - prevRelVx, obsRelY - prevRelVy);
+      const rAlpha = jumpRel > Math.max(8, quadSize(this.motion) * 0.22) ? 0.8 : 0.6;
+      this.relVx = prevRelVx * (1 - rAlpha) + obsRelX * rAlpha;
+      this.relVy = prevRelVy * (1 - rAlpha) + obsRelY * rAlpha;
+      const aLim = Math.max(8, quadSize(this.motion) * 0.45);
+      this.relAx = Math.max(-aLim, Math.min(aLim, this.relAx * 0.45 + (obsRelX - prevRelVx) * 0.55));
+      this.relAy = Math.max(-aLim, Math.min(aLim, this.relAy * 0.45 + (obsRelY - prevRelVy) * 0.55));
     }
 
     let k = 0;
@@ -1292,6 +1395,8 @@ export class EdgeTracker {
     this.n = k;
     this.prevCrop = currCrop;
     this.searching = 0;
+    this.searchCamX = 0;
+    this.searchCamY = 0;
 
     if (k < Math.ceil(this.o.maxDots * 0.78) && (this.frameNo % 4 === 0 || k < Math.ceil(this.o.maxDots * 0.5))) {
       this.seedEdges(f, currCrop, mask, this.o.maxDots - k);
@@ -1307,6 +1412,8 @@ export class EdgeTracker {
     }
     this.M = mul(new Float64Array([1, 0, dx, 0, 1, dy, 0, 0, 1]), this.M);
     this.predStep = identity();
+    this.searchCamX = 0;
+    this.searchCamY = 0;
     this.resetFilters(this.motion);
   }
 
@@ -1314,75 +1421,175 @@ export class EdgeTracker {
     return { quad: Array.from(this.motion), roi: Array.from(this.roi), conf, state, lost, points };
   }
 
+  private evalPatchNcc(crop: CroppedPyr, quad: ArrayLike<number>, qSize: number, dx: number, dy: number): { ncc: number; patch: Float32Array; std: number; lvl: number; sq: Float64Array } {
+    const t = this.extractCropPatch(crop, quad);
+    if (!this.tplInit || t.std <= 1.0) return { ncc: 0, ...t };
+    const nccInit = correlate(t.patch, this.tplInit);
+    const nccRecent = this.tplRecent ? correlate(t.patch, this.tplRecent) : nccInit;
+    let nccBlur = -1;
+    const tplBlur = blurTemplateAlongMotion(this.tplInit, TPL_SIZE, dx, dy, qSize, this.tplBlurTmp);
+    if (tplBlur) nccBlur = correlate(t.patch, tplBlur);
+    return { ncc: Math.max(nccInit, nccRecent * 0.94, nccBlur * 0.97), ...t };
+  }
+
   step(f: TrackerFrame): StepOut {
     this.frameNo++;
     this.rgba = f.rgba;
+    const cx = quadCx(this.roi);
+    const cy = quadCy(this.roi);
+    const qSize = quadSize(this.roi);
+
+    this.lastCam = this.shake.estimate(f, cx, cy, qSize, qSize);
     if (this.strong && f.rgba) {
       const c = circleOf(this.roi, f.w, f.h);
       this.depthField = c ? DepthField.build(f.rgba, f.w, f.h, c) : null;
     }
-    const cx = quadCx(this.roi);
-    const cy = quadCy(this.roi);
-    const qSize = quadSize(this.roi);
+
+    if (this.searching > 0) {
+      this.searchCamX = Math.max(-f.w * 0.45, Math.min(f.w * 0.45, this.searchCamX + this.lastCam.dx));
+      this.searchCamY = Math.max(-f.h * 0.45, Math.min(f.h * 0.45, this.searchCamY + this.lastCam.dy));
+    } else {
+      this.searchCamX = 0;
+      this.searchCamY = 0;
+    }
+
+    const predDx = this.searching > 0 ? this.searchCamX : this.lastCam.dx + this.relVx + 0.5 * this.relAx;
+    const predDy = this.searching > 0 ? this.searchCamY : this.lastCam.dy + this.relVy + 0.5 * this.relAy;
+    const predSpeed = Math.hypot(predDx, predDy);
     const gone = cx < -0.04 * f.w || cy < -0.04 * f.h || cx > 1.04 * f.w || cy > 1.04 * f.h;
 
-    const searchPad = this.searching > 0 ? Math.min(140, this.searching * 12) : 0;
-    const currCrop = this.makeCrop(f, cx + this.vx, cy + this.vy, qSize, searchPad);
+    const dynPad = predSpeed > 6 ? Math.min(130, predSpeed * 0.9 + 14) : 0;
+    const searchPad = this.searching > 0 ? Math.min(160, this.searching * 14 + dynPad) : dynPad;
+    const currCrop = this.makeCrop(f, cx + predDx, cy + predDy, qSize, searchPad);
 
-    let m = this.solve(currCrop, null);
+    let m = this.solve(currCrop, this.searching > 0 ? [predDx, predDy] : null);
+    let patchEval = m.ok && this.tplInit
+      ? this.evalPatchNcc(currCrop, m.abs ? transformQuad(m.abs, this.ref) : this.motion, qSize, predDx, predDy)
+      : null;
+
+    // If LK missed OR landed on a suspiciously low-correlation edge smear, run blur-aware coarse template rescue
+    const needsRescue = !m.ok || (patchEval !== null && (patchEval.ncc < 0.36 || (m.geo < 0.48 && patchEval.ncc < 0.52)));
+    if (needsRescue && this.tplInit && !gone) {
+      const tpl = this.tplRecent ?? this.tplInit;
+      const t = this.extractCropPatch(currCrop, this.motion);
+      const size = quadSize(t.sq);
+      const offPxX = predDx;
+      const offPxY = predDy;
+      const baseOffX = offPxX / (1 << t.lvl);
+      const baseOffY = offPxY / (1 << t.lvl);
+      const qPred = [
+        t.sq[0] + baseOffX, t.sq[1] + baseOffY,
+        t.sq[2] + baseOffX, t.sq[3] + baseOffY,
+        t.sq[4] + baseOffX, t.sq[5] + baseOffY,
+        t.sq[6] + baseOffX, t.sq[7] + baseOffY,
+      ];
+      const radius = Math.min(Math.max(currCrop.pyr[t.lvl].w, currCrop.pyr[t.lvl].h) * 0.46, size * (0.95 + 0.1 * this.searching) + 14);
+      let tplBlur = blurTemplateAlongMotion(this.tplInit, TPL_SIZE, offPxX, offPxY, qSize, this.tplBlurTmp);
+      let hit = searchTemplate(currCrop.pyr[t.lvl], qPred, tpl, TPL_SIZE, radius, Math.max(1.5, size / 12), tplBlur);
+      if (hit.score < 0.55 && this.tplInit !== tpl) {
+        const hitInit = searchTemplate(currCrop.pyr[t.lvl], qPred, this.tplInit, TPL_SIZE, radius, Math.max(1.5, size / 12), tplBlur);
+        if (hitInit.score > hit.score) hit = hitInit;
+      }
+      // If sudden motion blur occurred from standstill (no prior velocity), test H/V smear hypotheses
+      if (hit.score < 0.46 && Math.hypot(offPxX, offPxY) < 6) {
+        const hyp = Math.max(8, qSize * 0.45);
+        for (const [hx, hy] of [[hyp, 0], [0, hyp], [hyp * 0.7, hyp * 0.7], [hyp * 0.7, -hyp * 0.7]]) {
+          const hBlur = blurTemplateAlongMotion(this.tplInit, TPL_SIZE, hx, hy, qSize, this.tplBlurTmp);
+          if (!hBlur) continue;
+          const hHit = searchTemplate(currCrop.pyr[t.lvl], qPred, this.tplInit, TPL_SIZE, radius, Math.max(1.5, size / 12), hBlur);
+          if (hHit.score > hit.score) {
+            hit = hHit;
+            tplBlur = hBlur;
+          }
+        }
+      }
+      const sc = 1 << t.lvl;
+      const totalDx = offPxX + hit.dx * sc;
+      const totalDy = offPxY + hit.dy * sc;
+      const curNcc = patchEval ? patchEval.ncc : -1;
+
+      if ((!m.ok && hit.score >= 0.48) || (m.ok && hit.score >= Math.max(0.48, curNcc + 0.14))) {
+        const again = this.solve(currCrop, [totalDx, totalDy]);
+        let tookAgain = false;
+        if (again.ok) {
+          const aq = again.abs ? transformQuad(again.abs, this.ref) : this.motion;
+          const aEval = this.evalPatchNcc(currCrop, aq, qSize, totalDx, totalDy);
+          // Only accept LK refit if it didn't slide away from the clean template peak onto a background smear
+          if (aEval.ncc >= Math.max(curNcc + 0.06, hit.score - 0.14) || (!m.ok && hit.score < 0.56)) {
+            m = again;
+            patchEval = aEval;
+            tookAgain = true;
+          }
+        }
+        if (!tookAgain && hit.score >= 0.52) {
+          this.shiftAll(totalDx, totalDy);
+          this.n = 0;
+          this.age = new Uint16Array(0);
+          this.seedEdges(f, currCrop, f.mask, this.o.maxDots);
+          this.prevCrop = currCrop;
+          this.searching = 0;
+          this.unlike = 0;
+          this.lastNccScore = hit.score;
+          this.relVx = this.relVx * 0.4 + (totalDx - this.lastCam.dx) * 0.6;
+          this.relVy = this.relVy * 0.4 + (totalDy - this.lastCam.dy) * 0.6;
+          return this.out(0, Math.min(1, hit.score * 0.86), false, this.initialPoints());
+        }
+      }
+    }
 
     if (!m.ok) {
       this.searching++;
       this.vx *= 0.5;
       this.vy *= 0.5;
+      this.relVx *= 0.4;
+      this.relVy *= 0.4;
+      this.relAx = 0;
+      this.relAy = 0;
+      this.lastNccScore = 0;
+      return this.out(1, 0, gone || this.searching > 30, m.points);
+    }
 
-      const tpl = this.tplRecent ?? this.tplInit;
-      if (tpl && !gone) {
-        const t = this.extractCropPatch(currCrop, this.motion);
-        const size = quadSize(t.sq);
-        const radius = Math.min(Math.max(currCrop.pyr[t.lvl].w, currCrop.pyr[t.lvl].h) * 0.42, size * (0.8 + 0.06 * this.searching) + 8);
-        let hit = searchTemplate(currCrop.pyr[t.lvl], t.sq, tpl, TPL_SIZE, radius, Math.max(2, size / 10));
-        if (hit.score < 0.55 && this.tplInit && this.tplInit !== tpl) {
-          const hitInit = searchTemplate(currCrop.pyr[t.lvl], t.sq, this.tplInit, TPL_SIZE, radius, Math.max(2, size / 10));
-          if (hitInit.score > hit.score) hit = hitInit;
+    // Reject solutions clipped onto frame borders or weak drifted background edge smears
+    const mQuad = m.abs ? transformQuad(m.abs, this.ref) : this.motion;
+    const mcx = quadCx(mQuad);
+    const mcy = quadCy(mQuad);
+    const borderClipped =
+      mcx < qSize * 0.16 || mcx > f.w - qSize * 0.16 || mcy < qSize * 0.16 || mcy > f.h - qSize * 0.16;
+    if (borderClipped && (!patchEval || patchEval.ncc < 0.46 || m.geo < 0.65)) {
+      this.searching++;
+      this.lastNccScore = 0;
+      return this.out(1, 0, gone, m.points);
+    }
+
+    // Immediate post-solve sanity gate so drifted background edge smears are rejected in <= 2 frames (not 5!)
+    if (patchEval && this.tplInit) {
+      this.lastNccScore = patchEval.ncc;
+      if (patchEval.ncc < 0.20 || (patchEval.ncc < 0.28 && m.inliers < 8)) {
+        this.unlike = patchEval.ncc < 0.15 ? this.unlike + 2 : this.unlike + 1;
+        if (this.unlike >= 2) {
+          this.unlike = 0;
+          this.searching = 1;
+          this.relVx *= 0.4;
+          this.relVy *= 0.4;
+          return this.out(1, 0, false, m.points);
         }
-        if (hit.score >= 0.56) {
-          const sc = 1 << t.lvl;
-          const again = this.solve(currCrop, [hit.dx * sc, hit.dy * sc]);
-          if (again.ok) {
-            m = again;
-          } else {
-            this.shiftAll(hit.dx * sc, hit.dy * sc);
-            this.n = 0;
-            this.age = new Uint16Array(0);
-            this.seedEdges(f, currCrop, f.mask, this.o.maxDots);
-            this.prevCrop = currCrop;
-            this.searching = 0;
-            return this.out(0, Math.min(1, hit.score * 0.85), false, this.initialPoints());
-          }
-        }
+      } else {
+        this.unlike = 0;
       }
-      if (!m.ok) return this.out(1, 0, gone || this.searching > 30, m.points);
     }
 
     this.accept(f, currCrop, f.mask, m);
 
     let conf = Math.min(1, 0.35 + 0.65 * Math.min(1, m.geo * 1.15) * Math.min(1, m.inliers / 8));
     if (this.tplInit) {
-      const t = this.extractCropPatch(currCrop, this.motion);
+      const mx = quadCx(this.motion) - cx;
+      const my = quadCy(this.motion) - cy;
+      const t = this.evalPatchNcc(currCrop, this.motion, qSize, mx, my);
       if (t.std > 1.2) {
-        const nccInit = correlate(t.patch, this.tplInit);
-        const nccRecent = this.tplRecent ? correlate(t.patch, this.tplRecent) : nccInit;
-        const ncc = Math.max(nccInit, nccRecent * 0.94);
-        conf = 0.68 * conf + 0.32 * Math.max(0, ncc);
-        this.unlike = ncc < 0.08 ? this.unlike + 1 : 0;
-        if (this.unlike >= 5) {
-          this.unlike = 0;
-          this.searching = 1;
-          return this.out(1, 0, false, m.points);
-        }
-        // Gently adapt recent template when tracking is confident so lighting/angle shifts don't accumulate mismatch
-        if (conf >= 0.72 && ncc >= 0.45 && this.tplRecent) {
+        this.lastNccScore = t.ncc;
+        conf = 0.68 * conf + 0.32 * Math.max(0, t.ncc);
+        // Adapt recent template ONLY on sharp, rock-solid frames (never absorb motion blur or drift!)
+        if (conf >= 0.72 && t.ncc >= 0.50 && Math.hypot(mx, my) < qSize * 0.25 && this.tplRecent) {
           let sq = 0;
           for (let i = 0; i < this.tplRecent.length; i++) {
             const v = this.tplRecent[i] * 0.88 + t.patch[i] * 0.12;

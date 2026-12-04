@@ -20,7 +20,7 @@ import { addSegment, DEFAULT_ADJUST, makeSegment, segEnd, segmentAt, segStart } 
 import { assetAspect, makeAttach } from './resolve';
 import { detectEntities, ensureLandmarker, landmarkerReady, SemanticTracker } from './semantic';
 import { conformRegion, defaultRegion, dualQuad, effectiveSettings, FULL_FRAME, isSemantic, trackState, useTrack, type LiveTrack } from './state';
-import { FpsMeter, Pacer, TARGET_TRACK_FPS, demoteRepeatedLocks } from './guard';
+import { FpsMeter, demoteRepeatedLocks } from './guard';
 
 const MESSAGES: Record<string, string> = {
   'low-detail': 'Low detail. Try a different area or adjust settings',
@@ -122,9 +122,8 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
   const semantic = isSemantic(settings.tracker) ? settings.tracker : null;
 
   cancel = false;
-  // Real, measured tracking speed (completed tracker steps only) and the pacing that keeps the load near the target
+  // Real, measured tracking speed (completed tracker steps only)
   const fps = new FpsMeter(12);
-  const pacer = new Pacer(TARGET_TRACK_FPS);
   ui.patch({ phase: 'preparing', status: 'Preparing…', progress: 0, frames: 0, speed: 0, live: null, detected: null });
   let source: FrameSource | null = null;
   let live: LiveTrack | null = null;
@@ -234,7 +233,6 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
             await uiYield();
           }
           fps.mark();
-          await pacer.wait();
         }
       } else {
         // Pipelined decode + worker tracking + overlapped HUD update
@@ -284,7 +282,7 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
             lost = true;
             break;
           }
-          await pacer.wait();
+          if (!wantUi && n % 4 === 0) await uiYield();
         }
       }
       frameDuration = source.frameDuration || frameDuration;
@@ -369,7 +367,7 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
               lost = true;
               break;
             }
-            await pacer.wait();
+            if (!wantUi && n % 4 === 0) await uiYield();
           }
         } finally {
           engine.setTrackingFrame(clipId, null);
@@ -463,7 +461,7 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
                 gapLost = true;
                 break;
               }
-              await pacer.wait();
+              if (gi % 4 === 0) await uiYield();
             }
 
             // Step once onto resumeIdx to measure endpoint discrepancy for seamless drift-free stitching
@@ -613,7 +611,7 @@ export async function startTracking(clipId: string, run: TrackRun = {}): Promise
                     lost = true;
                     break;
                   }
-                  await pacer.wait();
+                  if (!wantUi && nTail % 4 === 0) await uiYield();
                 }
               }
             }

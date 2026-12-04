@@ -43,6 +43,7 @@ import {
   type LKParams,
   type Pyramid,
 } from './vision';
+import { blurTemplateAlongMotion, CameraShakeEstimator, type ShakeEstimate } from './shake';
 
 export const POINT_INLIER = 0;
 export const POINT_OUTLIER = 1;
@@ -153,8 +154,17 @@ export class PointTracker {
   private pose = { cx: 0, cy: 0, s: 1, th: 0 };
   private vx = 0;
   private vy = 0;
+  private relVx = 0;
+  private relVy = 0;
+  private relAx = 0;
+  private relAy = 0;
+  private searchCamX = 0;
+  private searchCamY = 0;
+  private shake = new CameraShakeEstimator();
+  private lastCam: ShakeEstimate = { dx: 0, dy: 0, conf: 0 };
   private tplInit: Float32Array | null = null;
   private tplRecent: Float32Array | null = null;
+  private tplBlurTmp = new Float32Array(TPL * TPL);
   private searching = 0;
   private unlike = 0;
   private frameNo = 0;
@@ -186,6 +196,9 @@ export class PointTracker {
   private sSeedExisting = new Float32Array(0);
   private sPairRatios = new Float64Array(360);
   private sPairAngs = new Float64Array(360);
+  private sDxs = new Float64Array(0);
+  private sDys = new Float64Array(0);
+  private sDevs = new Float64Array(0);
   private pLocalQ = new Float64Array(8);
   private pSq = new Float64Array(8);
   private pScratch = new Float32Array(TPL * TPL);
@@ -222,6 +235,9 @@ export class PointTracker {
     this.sFeatVx = new Float64Array(cap);
     this.sFeatVy = new Float64Array(cap);
     this.sSeedExisting = new Float32Array(cap * 2);
+    this.sDxs = new Float64Array(cap);
+    this.sDys = new Float64Array(cap);
+    this.sDevs = new Float64Array(cap);
   }
 
   private resetFilters(q: ArrayLike<number>) {
@@ -302,7 +318,7 @@ export class PointTracker {
           for (let y = 0; y < ch; y++) out.set(f.gray.subarray((oy + y) * f.w + ox, (oy + y) * f.w + ox + cw), y * cw);
           return out;
         })();
-    const lvls = Math.min(this.P.levels, Math.max(2, Math.floor(Math.log2(Math.min(cw, ch) / 14))));
+    const lvls = Math.min(Math.max(3, this.P.levels), Math.max(2, Math.floor(Math.log2(Math.min(cw, ch) / 12))));
     return { ox, oy, w: cw, h: ch, pyr: buildPyramid(gray, cw, ch, lvls) };
   }
 
@@ -447,6 +463,14 @@ export class PointTracker {
     this.n = 0;
     this.vx = 0;
     this.vy = 0;
+    this.relVx = 0;
+    this.relVy = 0;
+    this.relAx = 0;
+    this.relAy = 0;
+    this.searchCamX = 0;
+    this.searchCamY = 0;
+    this.lastCam = { dx: 0, dy: 0, conf: 0 };
+    this.shake.reset(f);
     this.searching = 0;
     this.unlike = 0;
     this.frameNo = 0;
@@ -524,6 +548,8 @@ export class PointTracker {
     this.pose.cy += dy;
     this.M = mul(new Float64Array([1, 0, dx, 0, 1, dy, 0, 0, 1]), this.M);
     this.predStep = identity();
+    this.searchCamX = 0;
+    this.searchCamY = 0;
     this.resetFilters(this.motion);
   }
 
@@ -533,6 +559,8 @@ export class PointTracker {
     this.age = new Uint16Array(0);
     this.n = 0;
     this.predStep = identity();
+    this.searchCamX = 0;
+    this.searchCamY = 0;
     this.append(this.seed(crop, f.mask, this.P.maxPts));
     this.prevCrop = crop;
   }
@@ -569,10 +597,20 @@ export class PointTracker {
     let pose = this.pose;
     let abs: Mat3 | null = null;
 
-    const predDx = shift ? shift[0] : this.vx;
-    const predDy = shift ? shift[1] : this.vy;
-    const loose = this.searching > 0 ? 2 : 1;
-    const useMatPred = !shift && this.searching === 0 && this.frameNo > 1;
+    const isFrame = o.kind === 'frame';
+    const predDx = shift
+      ? shift[0]
+      : isFrame
+        ? (this.lastCam.conf >= 0.35 ? this.lastCam.dx : this.vx)
+        : this.lastCam.dx + this.relVx + 0.5 * this.relAx;
+    const predDy = shift
+      ? shift[1]
+      : isFrame
+        ? (this.lastCam.conf >= 0.35 ? this.lastCam.dy : this.vy)
+        : this.lastCam.dy + this.relVy + 0.5 * this.relAy;
+    const fastShake = Math.hypot(this.lastCam.dx, this.lastCam.dy) > 5 || Math.hypot(predDx, predDy) > 10;
+    const loose = this.searching > 0 ? 2 : fastShake ? 1.7 : 1;
+    const useMatPred = !shift && this.searching === 0 && this.frameNo > 1 && this.lastCam.conf < 0.35 && Math.hypot(this.lastCam.dx, this.lastCam.dy) < 2.5;
 
     if (n > 0) {
       for (let i = 0; i < n; i++) {
@@ -639,7 +677,7 @@ export class PointTracker {
           vy[k] = fwd[i * 2 + 1] - (this.off[i * 2] * sn + this.off[i * 2 + 1] * c);
         }
         const cx = median(vx, nUse), cy = median(vy, nUse);
-        const thr = Math.max(3, 0.07 * quadSize(this.ref) * s);
+        const thr = Math.max(fastShake ? 3.8 : 3, (fastShake ? 0.095 : 0.07) * quadSize(this.ref) * s);
         let wSum = 0, sx = 0, sy = 0;
         for (let k = 0; k < nUse; k++) {
           if (Math.hypot(vx[k] - cx, vy[k] - cy) <= thr) {
@@ -738,6 +776,37 @@ export class PointTracker {
         }
         break;
       }
+
+      if (!ok && nUse >= 2) {
+        const dxs = this.sDxs;
+        const dys = this.sDys;
+        for (let k = 0; k < nUse; k++) {
+          const i = use[k] * 2;
+          dxs[k] = fwd[i] - this.pts[i];
+          dys[k] = fwd[i + 1] - this.pts[i + 1];
+        }
+        const mx = median(dxs, nUse);
+        const my = median(dys, nUse);
+        const devs = this.sDevs;
+        for (let k = 0; k < nUse; k++) devs[k] = Math.hypot(dxs[k] - mx, dys[k] - my);
+        const mad = median(devs, nUse);
+        const gate = Math.max(P.thr * 1.4 * loose, mad * 2.6 + 0.8);
+        let q = 0;
+        for (let k = 0; k < nUse; k++) {
+          if (devs[k] <= gate) set[q++] = use[k];
+        }
+        if (q >= Math.max(nUse >= 3 ? 2 : 1, Math.ceil(0.28 * nUse)) && q >= Math.ceil(0.15 * n)) {
+          const stp = fitWeightedTranslationIRLS(this.pts, fwd, weights, set, q, P.thr * 0.85);
+          if (stp && Number.isFinite(applyX(stp, rx, ry))) {
+            H = stp;
+            abs = mul(stp, this.M);
+            inliers = q;
+            for (let k = 0; k < q; k++) status[set[k]] = POINT_INLIER;
+            geo = q / nUse;
+            ok = true;
+          }
+        }
+      }
     }
 
     const points = new Float32Array(n * 3);
@@ -776,18 +845,41 @@ export class PointTracker {
         this.fCy.reset(cy);
         this.fLogS.reset(Math.log(Math.max(0.05, rawS)));
         this.fTh.reset(unwrappedTh);
+      } else if (Math.hypot(this.lastCam.dx, this.lastCam.dy) > 6 || Math.hypot(rawCx - prevRawCx, rawCy - prevRawCy) > 12) {
+        this.fCx.reset(rawCx);
+        this.fCy.reset(rawCy);
+        for (let i = 0; i < 4; i++) {
+          const dx = this.ref[i * 2] - this.c0x, dy = this.ref[i * 2 + 1] - this.c0y;
+          const mc = Math.cos(th) * s, ms = Math.sin(th) * s;
+          this.motion[i * 2] = rawCx + dx * mc - dy * ms;
+          this.motion[i * 2 + 1] = rawCy + dx * ms + dy * mc;
+        }
       }
 
-      const mc = Math.cos(th) * s, ms = Math.sin(th) * s;
-      const rs = o.followSize ? s : 1;
-      const rth = o.followRotation && o.shape !== 'circle' ? th : 0;
-      const rc = Math.cos(rth) * rs, rsn = Math.sin(rth) * rs;
-      for (let i = 0; i < 4; i++) {
-        const dx = this.ref[i * 2] - this.c0x, dy = this.ref[i * 2 + 1] - this.c0y;
-        this.motion[i * 2] = cx + dx * mc - dy * ms;
-        this.motion[i * 2 + 1] = cy + dx * ms + dy * mc;
-        this.roi[i * 2] = cx + dx * rc - dy * rsn;
-        this.roi[i * 2 + 1] = cy + dx * rsn + dy * rc;
+      if (Math.hypot(this.lastCam.dx, this.lastCam.dy) > 6 || Math.hypot(rawCx - prevRawCx, rawCy - prevRawCy) > 12) {
+        for (let i = 0; i < 4; i++) {
+          const dx = this.ref[i * 2] - this.c0x, dy = this.ref[i * 2 + 1] - this.c0y;
+          const mc = Math.cos(th) * s, ms = Math.sin(th) * s;
+          this.motion[i * 2] = rawCx + dx * mc - dy * ms;
+          this.motion[i * 2 + 1] = rawCy + dx * ms + dy * mc;
+          const rs = o.followSize ? s : 1;
+          const rth = o.followRotation && o.shape !== 'circle' ? th : 0;
+          const rc = Math.cos(rth) * rs, rsn = Math.sin(rth) * rs;
+          this.roi[i * 2] = rawCx + dx * rc - dy * rsn;
+          this.roi[i * 2 + 1] = rawCy + dx * rsn + dy * rc;
+        }
+      } else {
+        const mc = Math.cos(th) * s, ms = Math.sin(th) * s;
+        const rs = o.followSize ? s : 1;
+        const rth = o.followRotation && o.shape !== 'circle' ? th : 0;
+        const rc = Math.cos(rth) * rs, rsn = Math.sin(rth) * rs;
+        for (let i = 0; i < 4; i++) {
+          const dx = this.ref[i * 2] - this.c0x, dy = this.ref[i * 2 + 1] - this.c0y;
+          this.motion[i * 2] = cx + dx * mc - dy * ms;
+          this.motion[i * 2 + 1] = cy + dx * ms + dy * mc;
+          this.roi[i * 2] = cx + dx * rc - dy * rsn;
+          this.roi[i * 2 + 1] = cy + dx * rsn + dy * rc;
+        }
       }
 
       if (wasSearching) {
@@ -813,10 +905,11 @@ export class PointTracker {
       this.updateRegion(m.H, m.abs);
       this.rawCx = quadCx(this.motion);
       this.rawCy = quadCy(this.motion);
+      const fastMove = Math.hypot(this.lastCam.dx, this.lastCam.dy) > 6 || Math.hypot(this.rawCx - prevRawCx, this.rawCy - prevRawCy) > 12;
 
-      if (wasSearching) {
+      if (wasSearching || fastMove) {
         this.resetFilters(this.motion);
-        this.predStep = identity();
+        if (wasSearching) this.predStep = identity();
       } else {
         const stepLoc = localSimilarity(m.H, this.rawCx, this.rawCy);
         if (stepLoc.scale >= 0.85 && stepLoc.scale <= 1.18 && Number.isFinite(m.H[2]) && Number.isFinite(m.H[5])) {
@@ -881,6 +974,19 @@ export class PointTracker {
 
     this.vx = this.vx * 0.4 + (this.rawCx - prevRawCx) * 0.6;
     this.vy = this.vy * 0.4 + (this.rawCy - prevRawCy) * 0.6;
+    if (o.kind !== 'frame') {
+      const obsRelX = this.rawCx - prevRawCx - this.lastCam.dx;
+      const obsRelY = this.rawCy - prevRawCy - this.lastCam.dy;
+      const pRelX = this.relVx;
+      const pRelY = this.relVy;
+      const qSz = Math.max(8, quadSize(this.motion));
+      const rAlpha = Math.hypot(obsRelX - pRelX, obsRelY - pRelY) > qSz * 0.22 ? 0.8 : 0.6;
+      this.relVx = pRelX * (1 - rAlpha) + obsRelX * rAlpha;
+      this.relVy = pRelY * (1 - rAlpha) + obsRelY * rAlpha;
+      const aLim = qSz * 0.45;
+      this.relAx = Math.max(-aLim, Math.min(aLim, this.relAx * 0.45 + (obsRelX - pRelX) * 0.55));
+      this.relAy = Math.max(-aLim, Math.min(aLim, this.relAy * 0.45 + (obsRelY - pRelY) * 0.55));
+    }
 
     let k = 0;
     for (let i = 0; i < this.n; i++) {
@@ -897,9 +1003,21 @@ export class PointTracker {
     this.n = k;
     this.prevCrop = currCrop;
     this.searching = 0;
+    this.searchCamX = 0;
+    this.searchCamY = 0;
     if (k < 0.68 * P.maxPts && (this.frameNo % P.reseedEvery === 0 || k < 0.4 * P.maxPts)) {
       this.append(this.seed(currCrop, f.mask, P.maxPts - k));
     }
+  }
+
+  private evalPatchNcc(crop: CroppedPyr, quad: ArrayLike<number>, qSize: number, dx: number, dy: number) {
+    const t = this.patch(crop, quad);
+    if (!this.tplInit || t.std <= 1.2) return { ncc: 0, ...t };
+    const nccInit = correlate(t.patch, this.tplInit);
+    const nccRecent = this.tplRecent ? correlate(t.patch, this.tplRecent) : nccInit;
+    const tplBlur = blurTemplateAlongMotion(this.tplInit, TPL, dx, dy, qSize, this.tplBlurTmp);
+    const nccBlur = tplBlur ? correlate(t.patch, tplBlur) : -1;
+    return { ncc: Math.max(nccInit, nccRecent * 0.94, nccBlur * 0.97), ...t };
   }
 
   step(f: TrackerFrame): StepOut {
@@ -910,62 +1028,151 @@ export class PointTracker {
     const qSize = quadSize(this.roi);
     const gone = o.kind !== 'frame' && (cx < -0.04 * f.w || cy < -0.04 * f.h || cx > 1.04 * f.w || cy > 1.04 * f.h);
 
-    const searchPad = this.searching > 0 ? Math.min(Math.max(f.w, f.h) * 0.45, this.searching * 18) : 0;
-    const currCrop = this.makeCrop(f, cx + this.vx, cy + this.vy, qSize, searchPad);
+    this.lastCam = o.kind === 'frame' ? this.shake.estimate(f) : this.shake.estimate(f, cx, cy, qSize, qSize);
+    if (o.kind !== 'frame' && this.searching > 0) {
+      this.searchCamX = Math.max(-f.w * 0.45, Math.min(f.w * 0.45, this.searchCamX + this.lastCam.dx));
+      this.searchCamY = Math.max(-f.h * 0.45, Math.min(f.h * 0.45, this.searchCamY + this.lastCam.dy));
+    } else {
+      this.searchCamX = 0;
+      this.searchCamY = 0;
+    }
+    const relScale = this.searching === 0 ? 1 : this.searching <= 2 ? 0.5 : 0;
+    const predDx = o.kind === 'frame'
+      ? (this.lastCam.conf >= 0.35 ? this.lastCam.dx : this.vx)
+      : this.searching > 0
+        ? this.searchCamX + this.relVx * relScale
+        : this.lastCam.dx + this.relVx + 0.5 * this.relAx;
+    const predDy = o.kind === 'frame'
+      ? (this.lastCam.conf >= 0.35 ? this.lastCam.dy : this.vy)
+      : this.searching > 0
+        ? this.searchCamY + this.relVy * relScale
+        : this.lastCam.dy + this.relVy + 0.5 * this.relAy;
+    const predSpeed = Math.hypot(predDx, predDy);
 
-    let m = this.solve(currCrop, null);
+    const dynPad = o.kind === 'frame' ? 0 : predSpeed > 6 ? Math.min(130, predSpeed * 0.9 + 14) : 0;
+    const searchPad = (this.searching > 0 ? Math.min(Math.max(f.w, f.h) * 0.45, this.searching * 18) : 0) + dynPad;
+    const currCrop = this.makeCrop(f, cx + predDx, cy + predDy, qSize, searchPad);
+
+    let m = this.solve(currCrop, this.searching > 0 && o.kind !== 'frame' ? [predDx, predDy] : null);
+    let patchEval: ReturnType<PointTracker['evalPatchNcc']> | null = null;
+    if (m.ok && this.tplInit && o.kind !== 'frame') {
+      const mQuad = m.abs
+        ? transformQuad(m.abs, this.ref)
+        : o.kind === 'features'
+          ? (() => {
+              const mc = Math.cos(m.pose.th) * m.pose.s, ms = Math.sin(m.pose.th) * m.pose.s;
+              const qTmp = new Float64Array(8);
+              for (let i = 0; i < 4; i++) {
+                const dx = this.ref[i * 2] - this.c0x, dy = this.ref[i * 2 + 1] - this.c0y;
+                qTmp[i * 2] = m.pose.cx + dx * mc - dy * ms;
+                qTmp[i * 2 + 1] = m.pose.cy + dx * ms + dy * mc;
+              }
+              return qTmp;
+            })()
+          : this.motion;
+      patchEval = this.evalPatchNcc(currCrop, mQuad, qSize, predDx, predDy);
+    }
+
+    const needsRescue = !m.ok || (patchEval !== null && (patchEval.ncc < 0.34 || (m.geo < 0.46 && patchEval.ncc < 0.50)));
+    if (needsRescue && P.recover && this.tplInit && o.kind !== 'frame' && !gone) {
+      const tpl = this.tplRecent ?? this.tplInit;
+      const t = this.patch(currCrop, this.motion);
+      const size = quadSize(t.sq);
+      const offPxX = predDx;
+      const offPxY = predDy;
+      const sc = 1 << t.lvl;
+      const bOx = offPxX / sc;
+      const bOy = offPxY / sc;
+      const qPred = [t.sq[0] + bOx, t.sq[1] + bOy, t.sq[2] + bOx, t.sq[3] + bOy, t.sq[4] + bOx, t.sq[5] + bOy, t.sq[6] + bOx, t.sq[7] + bOy];
+      const radius = Math.min(Math.max(currCrop.pyr[t.lvl].w, currCrop.pyr[t.lvl].h) * 0.46, size * (0.95 + 0.1 * this.searching) + 14);
+      const tplBlur = blurTemplateAlongMotion(this.tplInit, TPL, offPxX, offPxY, qSize, this.tplBlurTmp);
+      let hit = searchTemplate(currCrop.pyr[t.lvl], qPred, tpl, TPL, radius, Math.max(1.5, size / 12), tplBlur);
+      if (hit.score < 0.56 && this.tplInit !== tpl) {
+        const hitInit = searchTemplate(currCrop.pyr[t.lvl], qPred, this.tplInit, TPL, radius, Math.max(1.5, size / 12), tplBlur);
+        if (hitInit.score > hit.score) hit = hitInit;
+      }
+      if (hit.score < 0.46 && Math.hypot(offPxX, offPxY) < 6) {
+        const hyp = Math.max(8, qSize * 0.45);
+        for (const [hx, hy] of [[hyp, 0], [0, hyp], [hyp * 0.7, hyp * 0.7], [hyp * 0.7, -hyp * 0.7]]) {
+          const hBlur = blurTemplateAlongMotion(this.tplInit, TPL, hx, hy, qSize, this.tplBlurTmp);
+          if (!hBlur) continue;
+          const hHit = searchTemplate(currCrop.pyr[t.lvl], qPred, this.tplInit, TPL, radius, Math.max(1.5, size / 12), hBlur);
+          if (hHit.score > hit.score) hit = hHit;
+        }
+      }
+      const totalDx = offPxX + hit.dx * sc;
+      const totalDy = offPxY + hit.dy * sc;
+      const curNcc = patchEval ? patchEval.ncc : -1;
+      if ((!m.ok && hit.score >= 0.48) || (m.ok && hit.score >= Math.max(0.48, curNcc + 0.14))) {
+        const again = this.solve(currCrop, [totalDx, totalDy]);
+        let tookAgain = false;
+        if (again.ok) {
+          const aq = again.abs ? transformQuad(again.abs, this.ref) : this.motion;
+          const aEval = this.evalPatchNcc(currCrop, aq, qSize, totalDx, totalDy);
+          if (aEval.ncc >= Math.max(curNcc + 0.06, hit.score - 0.14) || (!m.ok && hit.score < 0.56)) {
+            m = again;
+            patchEval = aEval;
+            tookAgain = true;
+          }
+        }
+        if (!tookAgain && hit.score >= 0.52) {
+          this.shift(totalDx, totalDy);
+          this.reset(f, currCrop);
+          this.searching = 0;
+          this.unlike = 0;
+          this.relVx = this.relVx * 0.4 + (totalDx - this.lastCam.dx) * 0.6;
+          this.relVy = this.relVy * 0.4 + (totalDy - this.lastCam.dy) * 0.6;
+          return this.out(0, Math.min(1, hit.score * 0.85), false, m.points);
+        }
+      }
+    }
 
     if (!m.ok) {
       this.searching++;
       this.vx *= 0.5;
       this.vy *= 0.5;
-
+      this.relVx *= 0.4;
+      this.relVy *= 0.4;
+      this.relAx = 0;
+      this.relAy = 0;
       if (o.kind === 'frame') {
         this.reset(f, currCrop);
         return this.out(1, 0, this.searching > P.searchLimit, m.points);
       }
-      const tpl = this.tplRecent ?? this.tplInit;
-      if (P.recover && tpl && !gone) {
-        const t = this.patch(currCrop, this.motion);
-        const size = quadSize(t.sq);
-        const radius = Math.min(Math.max(currCrop.pyr[t.lvl].w, currCrop.pyr[t.lvl].h) * 0.45, size * (0.85 + 0.06 * this.searching) + 8);
-        let hit = searchTemplate(currCrop.pyr[t.lvl], t.sq, tpl, TPL, radius, Math.max(2, size / 12));
-        if (hit.score < 0.56 && this.tplInit && this.tplInit !== tpl) {
-          const hitInit = searchTemplate(currCrop.pyr[t.lvl], t.sq, this.tplInit, TPL, radius, Math.max(2, size / 12));
-          if (hitInit.score > hit.score) hit = hitInit;
+      return this.out(1, 0, gone || this.searching > P.searchLimit, m.points);
+    }
+
+    if (patchEval && this.tplInit && o.kind !== 'frame') {
+      if (patchEval.ncc < 0.20 || (patchEval.ncc < 0.28 && m.inliers < 8)) {
+        this.unlike = patchEval.ncc < 0.14 ? this.unlike + 2 : this.unlike + 1;
+        if (P.recover && this.unlike >= 2) {
+          this.unlike = 0;
+          this.searching = 1;
+          this.relVx *= 0.4;
+          this.relVy *= 0.4;
+          return this.out(1, 0, false, m.points);
         }
-        if (hit.score >= 0.56) {
-          const k = 1 << t.lvl;
-          const again = this.solve(currCrop, [hit.dx * k, hit.dy * k]);
-          if (again.ok) {
-            m = again;
-          } else {
-            this.shift(hit.dx * k, hit.dy * k);
-            this.reset(f, currCrop);
-            this.searching = 0;
-            return this.out(0, Math.min(1, hit.score * 0.85), false, m.points);
-          }
-        }
+      } else {
+        this.unlike = 0;
       }
-      if (!m.ok) return this.out(1, 0, gone || this.searching > P.searchLimit, m.points);
     }
 
     this.accept(f, currCrop, m);
     let conf = Math.min(1, 0.32 + 0.68 * Math.min(1, m.geo * 1.15) * Math.min(1, m.inliers / 10));
     if (this.tplInit && o.kind !== 'frame') {
-      const t = this.patch(currCrop, this.motion);
+      const mx = quadCx(this.motion) - cx;
+      const my = quadCy(this.motion) - cy;
+      const t = this.evalPatchNcc(currCrop, this.motion, qSize, mx, my);
       if (t.std > 1.2) {
-        const nccInit = correlate(t.patch, this.tplInit);
-        const nccRecent = this.tplRecent ? correlate(t.patch, this.tplRecent) : nccInit;
-        const ncc = Math.max(nccInit, nccRecent * 0.94);
-        conf = 0.65 * conf + 0.35 * Math.max(0, ncc);
-        this.unlike = ncc < 0.08 ? this.unlike + 1 : 0;
-        if (P.recover && this.unlike >= 5) {
+        conf = 0.65 * conf + 0.35 * Math.max(0, t.ncc);
+        if (t.ncc < 0.16) this.unlike++;
+        else if (t.ncc >= 0.22) this.unlike = 0;
+        if (P.recover && this.unlike >= 2) {
           this.unlike = 0;
           this.searching = 1;
           return this.out(1, 0, false, m.points);
         }
-        if (conf >= 0.72 && ncc >= 0.45 && this.tplRecent) {
+        if (conf >= 0.72 && t.ncc >= 0.48 && Math.hypot(mx, my) < qSize * 0.25 && this.tplRecent) {
           let sq = 0;
           for (let i = 0; i < this.tplRecent.length; i++) {
             const v = this.tplRecent[i] * 0.88 + t.patch[i] * 0.12;

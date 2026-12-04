@@ -748,9 +748,40 @@ export function correlate(a: Float32Array, b: Float32Array): number {
   return s;
 }
 
+let stScratch = new Float32Array(0);
+const ST_CS = 9;
+const stCoarseTpl = new Float32Array(ST_CS * ST_CS);
+const stCoarseAlt = new Float32Array(ST_CS * ST_CS);
+const stCoarseCand = new Float32Array(ST_CS * ST_CS);
+
+function downsampleTplZeroMean(src: Float32Array, S: number, dst: Float32Array, cs: number): boolean {
+  let mean = 0;
+  for (let y = 0; y < cs; y++) {
+    const sy = Math.min(S - 1, Math.floor(((y + 0.5) * S) / cs));
+    const r = sy * S;
+    for (let x = 0; x < cs; x++) {
+      const sx = Math.min(S - 1, Math.floor(((x + 0.5) * S) / cs));
+      const v = src[r + sx];
+      dst[y * cs + x] = v;
+      mean += v;
+    }
+  }
+  mean /= cs * cs;
+  let sq = 0;
+  for (let i = 0; i < cs * cs; i++) {
+    const v = dst[i] - mean;
+    dst[i] = v;
+    sq += v * v;
+  }
+  if (sq <= 1e-8) return false;
+  const inv = 1 / Math.sqrt(sq);
+  for (let i = 0; i < cs * cs; i++) dst[i] *= inv;
+  return true;
+}
+
 /**
- * Fast coarse-to-fine bounded re-detection: slide the quad inside ±radius and return the offset with the best
- * normalised cross-correlation against a reference template.
+ * Fast 2-stage coarse-to-fine bounded re-detection: sweeps a compact 9×9 template over ±radius (~8× faster),
+ * keeps the top 4 spatial peaks, then refines with full S×S correlation + 1px sub-pixel polish.
  */
 export function searchTemplate(
   L: Level,
@@ -759,25 +790,102 @@ export function searchTemplate(
   S: number,
   radius: number,
   step: number,
+  tplAlt?: Float32Array | null,
 ): { dx: number; dy: number; score: number } {
-  const scratch = new Float32Array(S * S);
+  const len = S * S;
+  if (stScratch.length < len) stScratch = new Float32Array(len);
+  const scratch = stScratch.subarray(0, len);
+  const coarseStep = Math.max(1.5, Math.min(4.0, step * 1.1));
+
   let best = { dx: 0, dy: 0, score: -1 };
+  const evalFull = (dx: number, dy: number): number => {
+    const { patch, std } = extractPatch(L, q, S, scratch, dx, dy);
+    if (std < 1.0) return -1;
+    let sc = correlate(patch, tpl);
+    if (tplAlt) {
+      const scAlt = correlate(patch, tplAlt) * 0.97;
+      if (scAlt > sc) sc = scAlt;
+    }
+    return sc;
+  };
+
   const scan = (cx: number, cy: number, rad: number, st: number) => {
     for (let dy = cy - rad; dy <= cy + rad + 1e-6; dy += st) {
       for (let dx = cx - rad; dx <= cx + rad + 1e-6; dx += st) {
-        const { patch, std } = extractPatch(L, q, S, scratch, dx, dy);
-        if (std < 1.2) continue;
-        const sc = correlate(patch, tpl);
+        const sc = evalFull(dx, dy);
         if (sc > best.score) best = { dx, dy, score: sc };
       }
     }
   };
-  const coarseStep = Math.max(2, step * 1.5);
-  scan(0, 0, radius, coarseStep);
-  if (best.score > -1) {
-    const midStep = Math.max(1, coarseStep * 0.45);
-    scan(best.dx, best.dy, coarseStep, midStep);
-    if (midStep > 1) scan(best.dx, best.dy, midStep, 1);
+
+  const useCoarse = radius / coarseStep > 8 && S >= 14 && downsampleTplZeroMean(tpl, S, stCoarseTpl, ST_CS);
+  const hasAlt = useCoarse && tplAlt ? downsampleTplZeroMean(tplAlt, S, stCoarseAlt, ST_CS) : false;
+
+  if (useCoarse) {
+    const invCs = 1 / ST_CS;
+    const cs2 = ST_CS * ST_CS;
+    const { img, w, h } = L;
+    const q0 = q[0], q1 = q[1], q2 = q[2], q3 = q[3], q4 = q[4], q5 = q[5], q6 = q[6], q7 = q[7];
+    const topDx = [0, 0, 0, 0];
+    const topDy = [0, 0, 0, 0];
+    const topSc = [-Infinity, -Infinity, -Infinity, -Infinity];
+
+    for (let dy = -radius; dy <= radius + 1e-6; dy += coarseStep) {
+      for (let dx = -radius; dx <= radius + 1e-6; dx += coarseStep) {
+        let sum = 0;
+        let k = 0;
+        for (let j = 0; j < ST_CS; j++) {
+          const v = (j + 0.5) * invCs;
+          const lx = q0 + (q6 - q0) * v + dx;
+          const ly = q1 + (q7 - q1) * v + dy;
+          const vx = q2 + (q4 - q2) * v + dx - lx;
+          const vy = q3 + (q5 - q3) * v + dy - ly;
+          for (let i = 0; i < ST_CS; i++, k++) {
+            const u = (i + 0.5) * invCs;
+            const val = sampleClamped(img, w, h, lx + vx * u, ly + vy * u);
+            stCoarseCand[k] = val;
+            sum += val;
+          }
+        }
+        const mean = sum / cs2;
+        let sq = 0, d0 = 0, dA = 0;
+        for (let i = 0; i < cs2; i++) {
+          const dv = stCoarseCand[i] - mean;
+          sq += dv * dv;
+          d0 += dv * stCoarseTpl[i];
+          if (hasAlt) dA += dv * stCoarseAlt[i];
+        }
+        if (sq <= cs2) continue;
+        const inv = 1 / Math.sqrt(sq);
+        let sc = d0 * inv;
+        if (hasAlt && dA * inv * 0.97 > sc) sc = dA * inv * 0.97;
+        for (let t = 0; t < 4; t++) {
+          if (sc > topSc[t]) {
+            for (let m = 3; m > t; m--) {
+              topSc[m] = topSc[m - 1];
+              topDx[m] = topDx[m - 1];
+              topDy[m] = topDy[m - 1];
+            }
+            topSc[t] = sc;
+            topDx[t] = dx;
+            topDy[t] = dy;
+            break;
+          }
+        }
+      }
+    }
+    const midStep = Math.max(1, coarseStep * 0.5);
+    for (let t = 0; t < 4; t++) {
+      if (Number.isFinite(topSc[t])) scan(topDx[t], topDy[t], coarseStep, midStep);
+    }
+    if (best.score > -1 && midStep > 1) scan(best.dx, best.dy, midStep * 1.1, 1);
+  } else {
+    scan(0, 0, radius, Math.max(1.25, Math.min(3.5, step * 0.9)));
+    if (best.score > -1) {
+      const midStep = Math.max(1, coarseStep * 0.45);
+      scan(best.dx, best.dy, coarseStep, midStep);
+      if (midStep > 1) scan(best.dx, best.dy, midStep * 1.1, 1);
+    }
   }
   return best;
 }

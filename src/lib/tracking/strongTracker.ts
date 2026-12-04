@@ -71,6 +71,7 @@ export class StrongEdgeTracker {
   private disagree = 0;
   private lockFrames = 0;
   private weakLook = 0;
+  private nanoDisagree = 0;
   private distrust = 0;
   private relockFails = 0;
   private lastRelock: { x: number; y: number; frame: number } | null = null;
@@ -100,6 +101,7 @@ export class StrongEdgeTracker {
     this.disagree = 0;
     this.lockFrames = 0;
     this.weakLook = 0;
+    this.nanoDisagree = 0;
     this.distrust = 0;
     this.relockFails = 0;
     this.nanoLock = false;
@@ -150,20 +152,26 @@ export class StrongEdgeTracker {
   }
 
   /** Colour + depth agreement of a circle with what the tracker remembers. Everything is read inside the circle. */
-  private appearanceAt(f: TrackerFrame, quad: ArrayLike<number>): number {
+  private appearanceAt(f: TrackerFrame, quad: ArrayLike<number>, cachedField?: DepthField | null): number {
     if (!f.rgba || !this.hasMem) return 0;
     const c = circleOf(quad, f.w, f.h);
     if (!c) return 0;
     if (sampleColorSig(f.rgba, f.w, f.h, c, this.sigTmp) < 6) return 0;
     const cs = colorSim(this.sigTmp, this.memColor);
-    const field = DepthField.build(f.rgba, f.w, f.h, c);
+    const aligned =
+      cachedField &&
+      Math.abs(cachedField.ox - c.x0) <= 2 &&
+      Math.abs(cachedField.oy - c.y0) <= 2 &&
+      Math.abs(cachedField.w - (c.x1 - c.x0 + 1)) <= 2 &&
+      Math.abs(cachedField.h - (c.y1 - c.y0 + 1)) <= 2;
+    const field = aligned ? cachedField : DepthField.build(f.rgba, f.w, f.h, c);
     if (!field) return cs;
     depthSignature(field, c, this.depthTmp);
     return 0.68 * cs + 0.32 * depthSim(this.depthTmp, this.memDepth);
   }
 
   /** Remember what the target looks like (colour + depth + structure). `blend` 1 = replace, small = adapt. */
-  private learn(f: TrackerFrame, quad: ArrayLike<number>, blend: number) {
+  private learn(f: TrackerFrame, quad: ArrayLike<number>, blend: number, cachedField?: DepthField | null) {
     if (!f.rgba) return;
     const c = circleOf(quad, f.w, f.h);
     if (!c) return;
@@ -172,7 +180,13 @@ export class StrongEdgeTracker {
       if (fresh) this.memColor.set(this.sigTmp);
       else for (let i = 0; i < SIG_BINS; i++) this.memColor[i] += (this.sigTmp[i] - this.memColor[i]) * blend;
     }
-    const field = DepthField.build(f.rgba, f.w, f.h, c);
+    const aligned =
+      cachedField &&
+      Math.abs(cachedField.ox - c.x0) <= 2 &&
+      Math.abs(cachedField.oy - c.y0) <= 2 &&
+      Math.abs(cachedField.w - (c.x1 - c.x0 + 1)) <= 2 &&
+      Math.abs(cachedField.h - (c.y1 - c.y0 + 1)) <= 2;
+    const field = aligned ? cachedField : DepthField.build(f.rgba, f.w, f.h, c);
     if (field && depthSignature(field, c, this.depthTmp) > 0) {
       if (fresh) this.memDepth.set(this.depthTmp);
       else for (let i = 0; i < DEPTH_LEN; i++) this.memDepth[i] += (this.depthTmp[i] - this.memDepth[i]) * blend;
@@ -285,27 +299,45 @@ export class StrongEdgeTracker {
   async step(f: TrackerFrame): Promise<StepOut> {
     this.frameNo++;
     // tell the dots which way the target is moving so their crop and warm start follow fast motion
-    if (this.nanoLock) this.edge.hint(this.nanoVx, this.nanoVy);
-    else if (this.lockFrames > 0) this.edge.hint(this.vx, this.vy);
+    if (this.nanoLock && Math.hypot(this.nanoVx - this.vx, this.nanoVy - this.vy) > 4) {
+      this.edge.hint(this.nanoVx, this.nanoVy);
+    } else if (this.lockFrames > 0) {
+      this.edge.hint(this.vx, this.vy);
+    }
 
     const e = this.edge.step(f);
     const ex = quadCx(e.quad);
     const ey = quadCy(e.quad);
     const esz = quadSize(e.quad);
+    const edgeNcc = this.edge.lastNcc;
+    const cam = this.edge.lastCamShift;
+    const shakeMag = Math.hypot(cam.dx, cam.dy);
+    const edgeSpeed = Math.hypot(ex - this.lastX, ey - this.lastY);
     const locked = e.state === 0 && !e.lost && this.distrust === 0;
 
-    // The object tracker is consulted on every frame: it is what keeps a fast, blurred or briefly hidden target,
-    // and its cost stays inside the frame budget of the paced analysis loop.
+    // Consult the object tracker immediately whenever edges face fast motion, blur, shake, disagreement,
+    // low confidence, or loss; on rock-solid calm frames, keep it warm with syncExternal & check every 4th frame.
     let o: StepOut | null = null;
     if (this.nano) {
-      if (true) {
+      const needNano =
+        !locked ||
+        e.conf < 0.78 ||
+        edgeNcc < 0.60 ||
+        edgeSpeed > Math.max(8, this.refSize * 0.14) ||
+        shakeMag > 3.5 ||
+        this.disagree > 0 ||
+        this.distrust > 0 ||
+        !this.nanoLock ||
+        this.frameNo % 4 === 0;
+
+      if (needNano) {
         try {
           o = await this.nano.step(f);
           const ox = quadCx(o.quad);
           const oy = quadCy(o.quad);
           if (o.state === 0 && this.nanoLock) {
-            this.nanoVx = this.nanoVx * 0.5 + (ox - this.nanoX) * 0.5;
-            this.nanoVy = this.nanoVy * 0.5 + (oy - this.nanoY) * 0.5;
+            this.nanoVx = this.nanoVx * 0.45 + (ox - this.nanoX) * 0.55;
+            this.nanoVy = this.nanoVy * 0.45 + (oy - this.nanoY) * 0.55;
           }
           this.nanoX = ox;
           this.nanoY = oy;
@@ -313,6 +345,12 @@ export class StrongEdgeTracker {
         } catch {
           this.nano = null;
         }
+      } else {
+        this.nano.syncExternal(f, ex, ey, esz, esz, this.vx, this.vy, cam);
+        this.nanoVx = this.vx;
+        this.nanoVy = this.vy;
+        this.nanoX = ex;
+        this.nanoY = ey;
       }
     }
     if (this.distrust > 0) this.distrust--;
@@ -320,46 +358,82 @@ export class StrongEdgeTracker {
     if (locked) {
       this.lockFrames++;
       let out = e;
+      let usedEdgeField = true;
       if (o && o.state === 0) {
-        const d = Math.hypot(quadCx(o.quad) - ex, quadCy(o.quad) - ey);
-        if (d > Math.max(esz, quadSize(o.quad)) * 0.45) {
-          // The dots and the object tracker disagree. When the object tracker is confident it is the dots that
-          // drifted (fast motion, blur, a partial occlusion), so the circle follows it and the dots are re-seeded.
+        const ox = quadCx(o.quad);
+        const oy = quadCy(o.quad);
+        const oSize = quadSize(o.quad);
+        const d = Math.hypot(ox - ex, oy - ey);
+        const disagreeThr = Math.max(3.5, Math.max(esz, oSize) * 0.11);
+
+        if (d > disagreeThr) {
+          // Arbitrate edge vs object tracker using appearance + directional blur-aware structure agreement
+          const appEdge = this.appearanceAt(f, e.quad, this.edge.lastDepth);
+          const appNano = this.appearanceAt(f, o.quad);
+          const nccNano = this.nano
+            ? this.nano.blurAnchorSimAt(f, ox, oy, oSize, oSize, ox - this.lastX, oy - this.lastY)
+            : 0;
+          const edgeTrust = e.conf * 0.32 + appEdge * 0.30 + Math.max(0, edgeNcc) * 0.38;
+          const nanoTrust = o.conf * 0.36 + appNano * 0.26 + Math.max(0, nccNano) * 0.38;
+
           this.disagree++;
-          if (o.conf >= 0.6) {
+          if (
+            (o.conf >= 0.56 && (nanoTrust >= edgeTrust - 0.04 || edgeNcc < 0.48 || appEdge < 0.36 || this.disagree >= 2)) ||
+            (e.conf < 0.62 && o.conf >= 0.50)
+          ) {
             if (!this.edge.init(f, o.quad, true)) {
-              out = { ...e, quad: o.quad.slice(), roi: o.quad.slice(), conf: Math.min(1, o.conf * 0.9), state: 0, lost: false };
+              out = { ...e, quad: o.quad.slice(), roi: o.quad.slice(), conf: Math.min(1, Math.max(o.conf, nanoTrust)), state: 0, lost: false };
               this.disagree = 0;
               this.lockFrames = 0;
               this.weakLook = 0;
+              usedEdgeField = false;
             }
           } else {
-            out = { ...e, conf: e.conf * 0.8 };
+            out = { ...e, conf: e.conf * 0.85 };
           }
         } else {
           this.disagree = 0;
-          // Under fast motion and blur the dots lag behind; when the object tracker is clearly confident and the
-          // dots are not, the circle follows the object tracker and the dots are re-seeded on it.
-          if (o.conf >= 0.75 && e.conf < 0.55 && !this.edge.init(f, o.quad, true)) {
-            out = { ...e, quad: o.quad.slice(), roi: o.quad.slice(), conf: Math.min(1, o.conf * 0.92), state: 0, lost: false };
+          this.nanoDisagree = 0;
+          if (o.conf >= 0.72 && e.conf < 0.58 && !this.edge.init(f, o.quad, true)) {
+            out = { ...e, quad: o.quad.slice(), roi: o.quad.slice(), conf: Math.min(1, o.conf * 0.94), state: 0, lost: false };
             this.lockFrames = 0;
             this.weakLook = 0;
+            usedEdgeField = false;
           } else {
             out = { ...e, conf: Math.min(1, e.conf * 1.06 + 0.04) };
           }
         }
       } else if (o) {
-        out = { ...e, conf: e.conf * 0.85 };
+        // Object tracker explicitly says target is NOT visible / lost; reject unverified newly-relocked/weak edge locks quickly
+        this.nanoDisagree++;
+        const cached = usedEdgeField ? this.edge.lastDepth : null;
+        const lookNow = this.appearanceAt(f, out.quad, cached);
+        const structOk = !this.memTplOk || (() => {
+          const p = this.patchAt(f, out.quad);
+          return p ? correlate(p, this.memTpl) >= 0.36 : false;
+        })();
+        if (!structOk || lookNow < 0.38 || (this.nanoDisagree >= 2 && (this.lockFrames <= 6 || edgeNcc < 0.52 || lookNow < 0.60))) {
+          this.weakLook = 0;
+          this.nanoDisagree = 0;
+          this.distrust = 4;
+          this.lockFrames = 0;
+          return { ...e, state: 1, lost: false, conf: 0 };
+        }
+        out = { ...e, conf: e.conf * 0.82 };
+      } else {
+        this.nanoDisagree = 0;
       }
 
-      // Quality guard: a lock whose colour + depth no longer resemble the target is not a lock.
-      if (this.frameNo % 2 === 0) {
-        const look = this.appearanceAt(f, out.quad);
-        if (look >= 0.72 && out.conf >= 0.6) this.learn(f, out.quad, 0.05);
-        this.weakLook = look < 0.18 ? this.weakLook + 2 : 0;
-        if (this.weakLook >= 6) {
+      // Quality guard: check every frame when shaky/weak/low-NCC, or every 2nd frame otherwise, reusing edge DepthField
+      if (this.frameNo % 2 === 0 || out.conf < 0.65 || edgeNcc < 0.45) {
+        const cached = usedEdgeField ? this.edge.lastDepth : null;
+        const look = this.appearanceAt(f, out.quad, cached);
+        if (look >= 0.72 && out.conf >= 0.65 && edgeNcc >= 0.55) this.learn(f, out.quad, 0.05, cached);
+        const badLook = look < 0.18 || (look < 0.28 && usedEdgeField && edgeNcc < 0.25);
+        this.weakLook = badLook ? this.weakLook + 1 : 0;
+        if (this.weakLook >= 2) {
           this.weakLook = 0;
-          this.distrust = 8;
+          this.distrust = 6;
           this.lockFrames = 0;
           return { ...e, state: 1, lost: false, conf: 0 };
         }
@@ -368,8 +442,8 @@ export class StrongEdgeTracker {
       const q = out.quad;
       const ncx = quadCx(q);
       const ncy = quadCy(q);
-      this.vx = this.vx * 0.5 + (ncx - this.lastX) * 0.5;
-      this.vy = this.vy * 0.5 + (ncy - this.lastY) * 0.5;
+      this.vx = this.vx * 0.45 + (ncx - this.lastX) * 0.55;
+      this.vy = this.vy * 0.45 + (ncy - this.lastY) * 0.55;
       this.lastX = ncx;
       this.lastY = ncy;
       if (this.relockFails > 0 && this.lockFrames > 30) this.relockFails = 0;
@@ -389,11 +463,19 @@ export class StrongEdgeTracker {
 
     let found: number[] | null = null;
     let byObject = false;
-    // The object tracker already validates its own locks (score, colour, peak sharpness, structure), so a lock it
-    // reports after a loss is taken as the target coming back.
     if (o && o.state === 0 && o.conf >= 0.5) {
-      found = o.quad;
-      byObject = true;
+      const ox = quadCx(o.quad);
+      const oy = quadCy(o.quad);
+      const pen = this.ledger.penalty(ox, oy, this.frameNo);
+      const app = this.appearanceAt(f, o.quad);
+      const structOk = !this.memTplOk || (() => {
+        const p = this.patchAt(f, o.quad);
+        return p ? correlate(p, this.memTpl) >= 0.28 : false;
+      })();
+      if (pen < 0.65 && structOk && (app >= 0.32 || o.conf >= 0.76)) {
+        found = o.quad;
+        byObject = true;
+      }
     } else if (!this.nano) {
       // Without the object tracker the colour + depth + structure memory does the re-detection itself.
       found = await this.reacquire(f);
